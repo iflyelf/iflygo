@@ -15,7 +15,7 @@
 - ✅ **不安全路由 HA**：多网关加权 ECMP + 健康检查 + 自动故障切换
 - ✅ **Web 管理**：Token 接入、IPAM、证书签发、配置下发、自定义域名/二级前缀
 - ✅ **跨平台**：`CGO_ENABLED=0` 交叉编译，Linux / Windows / macOS / 树莓派 / NAS
-- ✅ **多种部署**：二进制/systemd、Windows 服务（SCM）、Docker Compose、Nginx 反向代理示例
+- ✅ **多种部署**：二进制/systemd（含多副本 HA）、Windows 服务（SCM）、Docker Compose、Nginx 反向代理示例
 - ✅ **移动客户端**：Android APK（完整 VpnService 隧道，兼容 HarmonyOS 4/4.2 及以下）
 - ✅ **远程桌面（CrossDesk）**：独立 CrossDesk Server + Coturn + Web 客户端集成，支持跨平台远控、桌面墙、文件传输、CLI/MCP、可信设备与自托管
 
@@ -183,14 +183,14 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/iflygo-client ./cmd/cli
 
 - Linux：内核支持 TUN/TAP，存在 `/dev/net/tun`；客户端与数据面节点需要 root 或 `CAP_NET_ADMIN`。
 - Windows 客户端：Windows 10/11 或 Server 2016+，管理员权限；使用 zip 包（内含 `wintun.dll`）。
-- 端口（默认值，均可配置）：
+- 端口（默认值/常用值，均可配置；以实际配置为准）：
 
 | 端口 | 协议 | 用途 |
 |---|---|---|
 | 8090 | TCP | 控制面 Web/API（`server.port`） |
 | 8091 | TCP | TCP 中继（默认控制面端口 +1；`tcp_relay.listen`） |
 | 443 | TCP/UDP | Edge HTTPS / Nebula（数据面节点） |
-| 6688 | UDP | Lighthouse / Relay |
+| 6688 | UDP | Lighthouse / Relay（节点 `public_port`，示例值） |
 | 80 | TCP | 可选：ACME HTTP-01 |
 | 5432 / 6379 | TCP | 外部 PostgreSQL / Redis（不对外暴露） |
 
@@ -707,6 +707,339 @@ sudo rm -rf /usr/local/bin/iflygo-client /var/lib/iflygo-client
 
 ---
 
+#### 10. 多服务端 / 高可用部署（二进制）
+
+适用于控制面多副本 + 多数据面节点的生产拓扑。
+
+##### 10.1 拓扑
+
+```text
+                    DNS / L4/L7 LB :443
+              ┌────────────┼────────────┐
+          console-1     console-2     console-3
+              └────────────┼────────────┘
+                 PostgreSQL（共享）
+                 Redis（可选，共享缓存）
+                 S3/OSS 或 NFS（共享制品）
+
+  数据面（可多节点）：
+  lighthouse × N   relay × N   edge × N   gateway × N
+```
+
+##### 10.2 控制面多实例要求
+
+- **必须 PostgreSQL**；SQLite 仅支持单实例（不要多个进程共享同一个 SQLite 文件）。
+- 所有 console：
+  - 会话密钥必须使用同一策略：要么所有副本显式设置相同的 `SESSION_SECRET`
+    （至少 16 字节，如 `openssl rand -hex 32`），要么全部留空，由首个实例
+    生成并写入共享数据库、其余副本自动复用。**不要一部分设置、一部分留空**，
+    否则各副本签发的会话互不认可。
+  - 相同 `server.external_url`（LB 对外地址，不是某个节点地址）。该值会写入
+    安装命令、CrossDesk 信令地址和 WebSocket 地址。
+  - 客户端 / Agent 只配置 LB 域名（enroll、心跳、配置拉取、升级），不要写死
+    某个 console 的 IP，否则该副本故障后无法自动切换。
+  - `trust_proxy: true`，`trusted_proxies` 填 LB / 反向代理的 IP 或 CIDR
+    （默认只信任本机回环；代理在其它机器时不填会退回 TCP 对端地址）。
+  - 相同 `ADMIN_USERNAME` 与首次启动密码；`EnsureAdmin` 只在 `local_users`
+    为空时创建账号，后续以数据库为准，不会覆盖已有密码。
+  - 相同二进制版本，滚动升级，不要长期混跑新旧版本。
+  - `server.agent_binary_dir`（默认 `./dist`）内容一致：随版本一起发布或挂载
+    共享目录，否则 `/api/agent/binary/*`、安装脚本和 Agent 自升级可能取到
+    不同版本。
+- 共享制品存储（任选其一）：
+  - `artifact.storage_type: s3`；
+  - `artifact.storage_type: oss`；
+  - 或 NFS 挂载到所有 console 的同一路径（不要各节点本地盘）。
+- 制品上传会按制品键加 PostgreSQL advisory lock，防止并发写同一文件；
+  但下载仍直接读存储，所以存储本身必须共享。
+- 建议共享 Redis：
+  - 多副本共享 HTTP 缓存，避免某个实例写操作后其他实例缓存不失效；
+  - Redis 不可用时自动降级，不会阻塞启动。
+- 数据库迁移：启动时自动执行。升级相关表使用 PostgreSQL advisory lock
+  串行化；隧道表迁移建议**先启动一个实例完成迁移，再扩容/启动其余实例**。
+  滚动升级时一次只更新一个 console，确认 `/ready` 后再继续。
+- 后台任务：
+  - 站点维护、任务编排（灰度/升级调度）用 PostgreSQL advisory lock 抢占执行权，
+    同一时刻只有一个实例推进；
+  - 任务批量删除、Agent 指令下发队列用 `FOR UPDATE SKIP LOCKED` 认领，
+    多副本可并行且不会重复处理同一行；
+  - 外部文件可用性探测等只写 Prometheus 指标的轻量任务每实例各自运行，
+    不参与选主。
+- 设置热更新的边界：`tcp_relay.*`、制品上传参数、AI 设置等有跨副本周期同步；
+  其余页面设置保存后只即时作用于当前副本，其他副本需重启后才会从数据库重新加载。
+  多副本环境修改 CrossDesk 开关、安全/客户端策略等全局设置后，请按 10.7
+  逐个重启副本。
+- 健康检查：`GET /ready`（只校验数据库连通性，不校验 Redis / 制品存储）。
+- PostgreSQL 连接数要按副本数核算：每个 console 默认 `max_open_conns: 50`，
+  且连接池会自动抬到至少「`artifact.max_concurrent_uploads` + 4」。
+  多副本时请相应提高数据库 `max_connections`，或下调单实例连接数。
+- 限流/防爆破是**单实例内存计数**：多副本时整体阈值会随副本数放大，重启后清零。
+  需要严格全局限流时，在 LB / WAF 层按真实客户端 IP 再做一层。
+- `/metrics` 是单实例指标：Prometheus 需要逐个副本抓取，不能只抓 LB；
+  全局统计需在 Prometheus 侧聚合。
+
+示例 `artifact`（S3）：
+
+```yaml
+artifact:
+  storage_type: s3
+  s3_endpoint: https://s3.example.com
+  s3_region: us-east-1
+  s3_bucket: iflygo-artifacts
+  s3_access_key: change-me
+  s3_secret_key: change-me
+  s3_use_ssl: true
+  max_concurrent_uploads: 4
+  lock_wait: 30m
+```
+
+##### 10.3 Nginx 多 upstream 示例
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream iflygo_console {
+    # WebSocket / 长轮询尽量固定到同一后端；L4 LB 也可用源地址哈希。
+    # 注意：ip_hash 不能与 backup 参数同时使用（Nginx 限制），
+    # 需要备用节点时请用 L4 LB + keepalived VIP，或改 round-robin。
+    ip_hash;
+    server 10.0.0.11:8090 max_fails=3 fail_timeout=10s;
+    server 10.0.0.12:8090 max_fails=3 fail_timeout=10s;
+    server 10.0.0.13:8090 max_fails=3 fail_timeout=10s;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name iflygo.example.com;
+
+    client_max_body_size 2g;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+
+    location / {
+        proxy_pass http://iflygo_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+
+    # Web SSH / VNC / RDP：关闭缓冲，避免画面/终端卡顿
+    location /api/liaison/ws {
+        proxy_pass http://iflygo_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+}
+```
+
+CrossDesk 原生信令必须固定到单个 console；在同一个 `server` 块中增加
+（示例固定到 console-1，原因见 10.4）：
+
+```nginx
+# 若修改了 crossdesk.signal_path，这里的路径也要同步
+location = /crossdesk/signal {
+    proxy_pass http://10.0.0.11:8090;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_buffering off;
+    proxy_read_timeout 86400s;
+    proxy_send_timeout 86400s;
+}
+```
+
+TCP 中继（默认 `tcp_relay.mode: auto` 时，每个 console 监听 `server.port + 1`，
+默认 8091；中继按连接转发，无跨连接状态，LB 可以按连接分发）：
+
+```nginx
+stream {
+    upstream iflygo_relay {
+        server 10.0.0.11:8091 max_fails=3 fail_timeout=10s;
+        server 10.0.0.12:8091 max_fails=3 fail_timeout=10s;
+    }
+    server {
+        listen 8091;
+        proxy_pass iflygo_relay;
+        proxy_timeout 3600s;
+    }
+}
+```
+
+所有 console 使用相同且非空的令牌（否则中继会接受任意来源）：
+
+```bash
+TCP_RELAY_TOKEN=change-me
+TCP_RELAY_ADVERTISE=iflygo.example.com:8091
+```
+
+> `TCP_RELAY_ADVERTISE` 必须指向 LB 的对外地址（不是某个 console 的内网地址），
+> 否则客户端会绕过 LB 直连单副本。页面保存的 `tcp_relay.*` 会通过数据库同步，
+> 环境变量只作为初始值。
+>
+> 同一台主机跑多个 console 时，`server.port` 与 `tcp_relay.listen` 必须错开，
+> 否则 8091 会冲突；生产建议副本分散到不同主机/故障域。
+>
+> 前置还有代理时，`ip_hash` 看到的可能是代理 IP；应改用 L4 源地址哈希，
+> 或在 Nginx 上用 `real_ip` 模块还原真实客户端 IP。
+> `/api/agent/*` 为长轮询，LB 空闲超时必须大于 `agent.poll_hold`（默认 20s）；
+> Agent 状态与指令队列在数据库，不要求会话粘滞。
+> `/api/liaison/ws`、`/crossdesk/signal` 等 WebSocket 还需支持 Upgrade 和长连接。
+
+##### 10.4 CrossDesk / 远程桌面在 HA 下的行为
+
+CrossDesk 原生信令 Hub 是**进程内内存状态**（`internal/crossdesk/hub.go`），
+不会跨副本广播：
+
+- 设备、密码、密钥、加入票据、授权、审计在共享数据库，跨实例一致；
+- 信令连接、在线 Host/Guest、进行中的会话只存在于处理该 WebSocket 的
+  console。`/crossdesk/stats` 的 `devices` 来自共享数据库，而
+  `connections` / `transmissions` 是当前实例的本地值；
+- **Host 与 Guest 必须连到同一个 console** 才能互相发现并建立会话。
+  `ip_hash` 只能保证同一公网 IP 落到同一副本，无法保证分处不同网络的
+  Host 与 Guest 命中同一副本；
+- WebSocket 断开后重连可能落到另一个副本，设备需要重新登录，进行中的
+  会话会中断；
+- 管理页的设备清单来自共享库，但连接/会话统计按实例展示，不是全局聚合。
+
+因此多副本生产部署至少选择一种：
+
+1. **推荐：信令路径固定单副本**。在 LB 上为 `/crossdesk/signal` 单独配置
+   一个 upstream（只指向一个 console，或一个仅承载 CrossDesk 的专用 console），
+   其余 Web UI 与 `/api` 仍走多副本。信令地址仍由 `server.external_url` +
+   信令路径推导，客户端无需改动。该 console 故障时信令会中断，重连到其它
+   副本后会话需要重建。
+2. **单副本承载 CrossDesk**：把 CrossDesk 相关流量固定到专用 console，
+   其余控制面多副本。
+3. 接受按实例查看与断线重连（仅适合实验/小规模）。
+
+按路径固定单副本要求 **L7（HTTP/HTTPS）负载均衡**；纯 L4 无法按路径分流，
+只能让整个入口指向单副本（或改用外部 CrossDesk Server）。
+
+如果既不能固定单副本，也不能接受会话中断，建议改用外部 CrossDesk Server
+（关闭原生信令），或暂不在多副本控制面启用 CrossDesk 远控。
+
+TURN 只是媒体中继，可独立部署多副本 / Coturn 集群（共享同一 `turn_secret`），
+不依赖信令所在实例。
+
+> Liaison 的 VNC/RDP/Web 终端是**单条 WebSocket 内的会话**，由处理该连接的
+> console 独立完成；连接断开即结束，不要求跨副本共享状态，但 LB 必须支持
+> Upgrade 且空闲超时足够长。
+
+##### 10.5 数据面多节点
+
+每个数据面节点独立安装二进制，不需要数据库：
+
+1. 控制台 **隧道 → 服务端节点** 创建节点，填写角色
+   （`lighthouse` / `relay` / `edge` / `gateway`）与 `public_host` / `public_port`；
+2. 下载该节点配置包，保存为：
+
+```text
+/etc/iflygo/node/ca.crt
+/etc/iflygo/node/node.crt
+/etc/iflygo/node/node.key
+/etc/iflygo/node/config.yml
+```
+
+3. 安装 systemd 模板并修改角色：
+
+```bash
+install -m 0644 deploy/systemd/iflygo-node.service /etc/systemd/system/
+# 编辑 ExecStart：
+#   -role lighthouse
+#   -role relay
+#   -role lighthouse,relay
+#   -role edge -edge-addr :443 -edge-routes /etc/iflygo/edge-routes.json
+systemctl daemon-reload
+systemctl enable --now iflygo-node
+```
+
+4. 多节点：
+   - lighthouse / relay 可部署多个，客户端自动切换；
+   - edge 可多节点 + DNS 轮询/LB；路由表更新后替换 JSON 并重启 edge；
+   - gateway 支持多节点加权 ECMP、健康检查、active-active/active-passive/fail-closed；
+   - 同一进程可用 `-role lighthouse,relay` 合并角色，共用同一份 overlay 配置。
+
+端口与权限：
+
+| 节点 | 端口 | 权限 |
+|---|---|---|
+| console | 8090/TCP（内部，`server.port`） | 无特殊 |
+| lighthouse / relay | 节点 `public_port`/UDP（文档示例 6688） | `CAP_NET_ADMIN` |
+| edge | 443/TCP（+80 ACME） | `CAP_NET_ADMIN` + `CAP_NET_BIND_SERVICE` |
+| gateway | overlay / NAT | `CAP_NET_ADMIN` |
+| TCP relay | 8091/TCP（默认 `server.port + 1`） | 无特殊 |
+
+> 创建服务端节点时**必须显式填写 `public_port`**，并与节点实际监听端口、防火墙/
+> 安全组、NAT 映射保持一致；留空生成的配置无法被其它节点按固定地址访问。
+> 客户端默认监听随机端口（`listen.port: 0`），不需要为客户端开放入站。
+>
+> 生产建议 console 与 edge 分机部署，避免 443 冲突；数据面节点使用 host 网络或
+> 正确的 UDP 端口映射。纯数据面不需要 `-c` 配置文件，也不需要 PostgreSQL。
+
+##### 10.6 多区域
+
+- 每个区域独立 console + 数据库 + 数据面，客户端 enroll 到最近区域；
+- 不建议跨高延迟区域共享同一个 PostgreSQL；
+- 跨区域访问通过 edge / DDNSTO / 公网入口，不把 overlay 拉成跨洲大二层。
+
+##### 10.7 滚动升级与回滚
+
+1. 备份 PostgreSQL 与共享制品存储；
+2. 替换一个 console 的二进制并重启，确认 `GET /ready` 正常、日志无迁移错误；
+3. 再依次替换其余 console；不要同时重启全部副本；
+4. 升级数据面节点（按角色分批），最后让客户端通过自动升级更新；
+5. 数据库迁移通常不可逆：回滚二进制前先确认旧版本能兼容新 schema，
+   否则用升级前的数据库快照恢复。
+
+> 客户端自动升级依赖版本号：发布前必须提升 `VERSION`，清单版本相同则跳过。
+> 旧版已安装服务建议重新执行 `iflygo-client service install`，以获得
+> `--auto-update` 和 Windows SCM 恢复动作。
+
+##### 10.8 验证
+
+```bash
+# LB 健康检查
+curl -fsS https://iflygo.example.com/ready
+
+# 每个 console 直连检查
+curl -fsS http://10.0.0.11:8090/ready
+curl -fsS http://10.0.0.12:8090/ready
+
+# 每个 console 的 TCP 中继监听
+ss -lntp | grep ':8091'
+
+# CrossDesk 统计（需开启 CrossDesk；连接数是当前实例，设备数来自共享库）
+curl -fsS https://iflygo.example.com/crossdesk/stats
+
+# 数据面
+systemctl status iflygo-node
+
+# 客户端
+iflygo-client status --state-dir /var/lib/iflygo-client
+```
+
+---
+
 ### 方式二：Docker / Docker Compose（快速体验/控制面）
 
 #### 镜像
@@ -1057,7 +1390,9 @@ sqlite3 /var/lib/iflygo/iflygo.db ".backup '/var/lib/iflygo/iflygo-$(date +%F).d
 - Windows 客户端启动失败：使用 zip 包（含 wintun.dll），以管理员运行；
   确认 `dist\windows\wintun\bin\<arch>\wintun.dll` 与 exe 的相对位置。
 - enroll 401：token 一次性/已过期，在页面重新生成。
-- 多副本：必须使用 PostgreSQL + 共享 `SESSION_SECRET`；SQLite 不支持多副本。
+- 多副本：必须使用 PostgreSQL（SQLite 不支持），并统一会话密钥策略
+  （全部设置相同 `SESSION_SECRET`，或全部留空由数据库共享）与制品存储；
+  CrossDesk 信令需固定到单副本。详见「方式一 → 10. 多服务端 / 高可用部署」。
 - 数据面 443 与 Nginx 冲突：console 与 edge 分机部署，或使用不同 IP/端口。
 
 ---
@@ -1069,7 +1404,7 @@ sqlite3 /var/lib/iflygo/iflygo.db ".backup '/var/lib/iflygo/iflygo-$(date +%F).d
 | 8090 | TCP | 控制面 Web/API（默认 `server.port`） |
 | 8091 | TCP | TCP 中继（默认控制面端口 +1，可配置/关闭） |
 | 443 | TCP/UDP | Edge 入口 / Nebula 数据面 |
-| 6688 | UDP | Lighthouse / Relay（`public_port` 可覆盖） |
+| 6688 | UDP | Lighthouse / Relay（节点 `public_port`，示例值） |
 | 80 | TCP | 可选：ACME HTTP-01 |
 | 5432 / 6379 | TCP | 外部 PostgreSQL / Redis（不对外暴露） |
 
