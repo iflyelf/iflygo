@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nhooyr.io/websocket"
@@ -35,6 +36,11 @@ type Hub struct {
 	passwordResults map[string]string
 	challenges      map[*client]*loginChallenge
 	tickets         map[string]*sessionTicket
+
+	// shared 非空时启用 Redis 跨副本信令（presence/投递/成员/票据）。
+	shared atomic.Pointer[sharedStore]
+	runMu  sync.RWMutex
+	runCtx context.Context
 }
 
 type sessionTicket struct {
@@ -68,6 +74,8 @@ type client struct {
 	ws     *websocket.Conn
 	remote string
 	userID string
+	// connID 区分同一用户的重连；旧连接的清理不能覆盖新连接的共享状态。
+	connID string
 	send   chan []byte
 	done   chan struct{}
 	once   sync.Once
@@ -115,8 +123,13 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(1 << 20)
+	connID, err := newNonce()
+	if err != nil {
+		connID = "conn-" + time.Now().Format("20060102150405.000000000")
+	}
 	c := &client{
-		hub: h, ws: conn, remote: remoteIP(r), send: make(chan []byte, 64), done: make(chan struct{}),
+		hub: h, ws: conn, remote: remoteIP(r), connID: connID,
+		send: make(chan []byte, 64), done: make(chan struct{}),
 	}
 	go c.writeLoop()
 	c.readLoop()
@@ -188,41 +201,77 @@ func (c *client) sendRaw(b []byte) {
 
 // unregister 清理连接、在线状态与传输关系。
 func (h *Hub) unregister(c *client) {
+	ctx := h.signalContext()
 	h.mu.Lock()
 	current := c.userID != "" && h.clients[c.userID] == c
-	if current {
-		delete(h.clients, c.userID)
-		if !isTemporaryID(c.userID) {
-			if tr := h.transmissions[c.userID]; tr != nil {
-				for g := range tr.guests {
-					if gc := h.clients[g]; gc != nil {
-						gc.sendJSON(map[string]any{
-							"type": "user_leave_transmission", "transmission_id": c.userID, "user_id": c.userID,
-						})
-					}
-				}
-			}
-			delete(h.transmissions, c.userID)
-		}
-		// 从其他传输中移除该 guest，并通知 host。
-		for tid, tr := range h.transmissions {
-			if tr.guests[c.userID] {
-				delete(tr.guests, c.userID)
-				if host := h.clients[tr.host]; host != nil {
-					host.sendJSON(map[string]any{
-						"type": "user_leave_transmission", "transmission_id": tid, "user_id": c.userID,
-					})
-				}
+	if !current {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.clients, c.userID)
+
+	hostGuests := make([]string, 0)
+	guestHosts := make([]string, 0)
+	if !isTemporaryID(c.userID) {
+		if tr := h.transmissions[c.userID]; tr != nil {
+			for g := range tr.guests {
+				hostGuests = append(hostGuests, g)
 			}
 		}
-		for k, t := range h.tickets {
-			if t.host == c.userID || t.guest == c.userID {
-				delete(h.tickets, k)
-			}
+		delete(h.transmissions, c.userID)
+	}
+	for tid, tr := range h.transmissions {
+		if tr.guests[c.userID] {
+			delete(tr.guests, c.userID)
+			guestHosts = append(guestHosts, tid)
+		}
+	}
+	for k, t := range h.tickets {
+		if t.host == c.userID || t.guest == c.userID {
+			delete(h.tickets, k)
 		}
 	}
 	h.mu.Unlock()
-	if current {
+
+	stillCurrent := true
+	if s := h.shared.Load(); s != nil && s.available() {
+		if instance, connID, ok := s.online(ctx, c.userID); ok &&
+			(instance != s.instanceID || connID != c.connID) {
+			// 用户已经重连到本副本的新连接或其它副本：旧连接不能再清理共享状态。
+			stillCurrent = false
+		}
+	}
+	if stillCurrent {
+		if s := h.shared.Load(); s != nil && s.available() {
+			s.setOffline(ctx, c.userID, c.connID)
+			if !isTemporaryID(c.userID) {
+				if guests, err := s.deleteHost(ctx, c.userID); err == nil {
+					hostGuests = append(hostGuests, guests...)
+				}
+			}
+			if hosts, err := s.guestHosts(ctx, c.userID); err == nil {
+				guestHosts = append(guestHosts, hosts...)
+			}
+			for _, host := range guestHosts {
+				_ = s.leave(ctx, host, c.userID)
+			}
+			s.deleteTicketsForUser(ctx, c.userID)
+		}
+	}
+
+	if stillCurrent {
+		for _, guest := range uniqueStrings(hostGuests) {
+			h.sendTo(ctx, guest, map[string]any{
+				"type": "user_leave_transmission", "transmission_id": c.userID, "user_id": c.userID,
+			})
+			h.logSession(audit.ActionCrossDeskSessionEnd, c.userID, c.userID, guest)
+		}
+		for _, host := range uniqueStrings(guestHosts) {
+			h.sendTo(ctx, host, map[string]any{
+				"type": "user_leave_transmission", "transmission_id": host, "user_id": c.userID,
+			})
+			h.logSession(audit.ActionCrossDeskSessionEnd, host, host, c.userID)
+		}
 		_ = h.store.MarkOnline(c.userID, false)
 	}
 }
@@ -542,6 +591,7 @@ func (h *Hub) resolveLogin(raw string) (Device, string, string, bool) {
 }
 
 func (h *Hub) bind(c *client) {
+	ctx := h.signalContext()
 	h.mu.Lock()
 	old := h.clients[c.userID]
 	h.clients[c.userID] = c
@@ -549,6 +599,19 @@ func (h *Hub) bind(c *client) {
 		h.transmissions[c.userID] = &transmission{host: c.userID, guests: map[string]bool{}}
 	}
 	h.mu.Unlock()
+
+	// 先写新连接的 presence，再关闭旧连接：旧连接 unregister 时会看到
+	// presence 已属于新连接，从而跳过共享状态清理，避免误删新会话。
+	if s := h.shared.Load(); s != nil && s.available() {
+		oldInstance, _, hadOld := s.online(ctx, c.userID)
+		if !isTemporaryID(c.userID) {
+			_ = s.ensureHost(ctx, c.userID)
+		}
+		_ = s.setOnline(ctx, c.userID, c.connID)
+		if hadOld && oldInstance != s.instanceID {
+			_ = s.kickInstance(ctx, oldInstance, c.userID)
+		}
+	}
 	if old != nil && old != c {
 		go old.close()
 	}
@@ -591,29 +654,33 @@ func (h *Hub) handleJoin(c *client, msg map[string]any) {
 		}
 	}
 
-	h.mu.Lock()
-	host := h.clients[target]
-	tr := h.transmissions[target]
-	if tr == nil && host != nil {
-		tr = &transmission{host: target, guests: map[string]bool{}}
-		h.transmissions[target] = tr
-	}
-	if host == nil || tr == nil {
-		h.mu.Unlock()
+	ctx := h.signalContext()
+	if isTemporaryID(target) || !h.online(ctx, target) || !h.isActiveHost(ctx, target) {
 		c.sendJSON(map[string]any{
 			"type": "user_join_transmission", "transmission_id": target,
 			"status": "failed", "error_code": "REMOTE_UNAVAILABLE", "reason": "Remote unavailable",
 		})
 		return
 	}
-	tr.guests[c.userID] = true
-	h.mu.Unlock()
-
-	host.sendJSON(map[string]any{
+	if err := h.joinTx(ctx, target, c.userID); err != nil {
+		c.sendJSON(map[string]any{
+			"type": "user_join_transmission", "transmission_id": target,
+			"status": "failed", "error_code": "REMOTE_UNAVAILABLE", "reason": "Remote unavailable",
+		})
+		return
+	}
+	if !h.sendTo(ctx, target, map[string]any{
 		"type": "user_join_transmission", "transmission_id": target,
 		"user_id": c.userID, "status": "success",
-	})
-	h.issueSessionTicket(target, c.userID, host, c)
+	}) {
+		h.leaveTx(ctx, target, c.userID)
+		c.sendJSON(map[string]any{
+			"type": "user_join_transmission", "transmission_id": target,
+			"status": "failed", "error_code": "REMOTE_UNAVAILABLE", "reason": "Remote unavailable",
+		})
+		return
+	}
+	h.issueSessionTicket(ctx, target, c.userID)
 	h.logSession(audit.ActionCrossDeskSessionStart, target, target, c.userID)
 }
 
@@ -628,14 +695,15 @@ func (h *Hub) handleUserList(c *client, msg map[string]any) {
 		c.sendJSON(map[string]any{"type": "user_id_list", "transmission_id": target, "user_id_list": []string{}, "status": "failed"})
 		return
 	}
-	h.mu.Lock()
+	ctx := h.signalContext()
+	guests := h.guests(ctx, target)
+	online := h.onlineMany(ctx, guests)
 	list := []string{target}
-	if tr := h.transmissions[target]; tr != nil {
-		for g := range tr.guests {
-			list = append(list, g)
+	for _, guest := range guests {
+		if online[guest] {
+			list = append(list, guest)
 		}
 	}
-	h.mu.Unlock()
 	c.sendJSON(map[string]any{"type": "user_id_list", "transmission_id": target, "user_id_list": list, "status": "success"})
 }
 
@@ -649,15 +717,8 @@ func (h *Hub) relay(c *client, msg map[string]any, kind string) {
 	if userID != "" && userID != c.userID {
 		return
 	}
-	h.mu.Lock()
-	tr := h.transmissions[tid]
-	if tr == nil || !authorized(tr, c.userID) || !authorized(tr, remote) {
-		h.mu.Unlock()
-		return
-	}
-	dest := h.clients[remote]
-	h.mu.Unlock()
-	if dest == nil {
+	ctx := h.signalContext()
+	if !h.authorized(ctx, tid, c.userID) || !h.authorized(ctx, tid, remote) {
 		return
 	}
 	out := map[string]any{"type": kind, "transmission_id": tid, "remote_user_id": c.userID}
@@ -695,7 +756,7 @@ func (h *Hub) relay(c *client, msg map[string]any, kind string) {
 			out[k] = v
 		}
 	}
-	dest.sendJSON(out)
+	h.sendTo(ctx, remote, out)
 }
 
 func (h *Hub) handleLeave(c *client, msg map[string]any) {
@@ -704,49 +765,42 @@ func (h *Hub) handleLeave(c *client, msg map[string]any) {
 	if userID == "" || userID != c.userID {
 		return
 	}
-	h.mu.Lock()
-	tr := h.transmissions[tid]
-	if tr == nil {
-		h.mu.Unlock()
-		return
-	}
-	if tr.host == c.userID {
+	ctx := h.signalContext()
+	if tid == c.userID {
 		// host 离开：通知所有 guest 并释放传输。
-		for g := range tr.guests {
-			if gc := h.clients[g]; gc != nil {
-				gc.sendJSON(map[string]any{"type": "user_leave_transmission", "transmission_id": tid, "user_id": c.userID})
-			}
-			h.logSession(audit.ActionCrossDeskSessionEnd, tid, c.userID, g)
+		for _, guest := range h.deleteHostTx(ctx, tid) {
+			h.deleteTicket(ctx, tid, guest)
+			h.sendTo(ctx, guest, map[string]any{
+				"type": "user_leave_transmission", "transmission_id": tid, "user_id": c.userID,
+			})
+			h.logSession(audit.ActionCrossDeskSessionEnd, tid, c.userID, guest)
 		}
-		delete(h.transmissions, tid)
-		h.mu.Unlock()
 		return
 	}
-	delete(tr.guests, c.userID)
-	host := h.clients[tr.host]
-	h.mu.Unlock()
-	h.logSession(audit.ActionCrossDeskSessionEnd, tid, tr.host, c.userID)
-	if host != nil {
-		host.sendJSON(map[string]any{"type": "user_leave_transmission", "transmission_id": tid, "user_id": c.userID})
+	if !h.isGuest(ctx, tid, c.userID) {
+		return
 	}
+	h.leaveTx(ctx, tid, c.userID)
+	h.deleteTicket(ctx, tid, c.userID)
+	h.logSession(audit.ActionCrossDeskSessionEnd, tid, tid, c.userID)
+	h.sendTo(ctx, tid, map[string]any{
+		"type": "user_leave_transmission", "transmission_id": tid, "user_id": c.userID,
+	})
 }
 
 func (h *Hub) handleDisconnectPeer(c *client, msg map[string]any) {
 	tid, _ := msg["transmission_id"].(string)
 	remote, _ := msg["remote_user_id"].(string)
-	h.mu.Lock()
-	tr := h.transmissions[tid]
-	if tr == nil || tr.host != c.userID || !tr.guests[remote] {
-		h.mu.Unlock()
+	ctx := h.signalContext()
+	if tid != c.userID || !h.isGuest(ctx, tid, remote) {
 		return
 	}
-	delete(tr.guests, remote)
-	guest := h.clients[remote]
-	h.mu.Unlock()
-	h.logSession(audit.ActionCrossDeskSessionEnd, tid, tr.host, remote)
-	if guest != nil {
-		guest.sendJSON(map[string]any{"type": "user_leave_transmission", "transmission_id": tid, "user_id": c.userID})
-	}
+	h.leaveTx(ctx, tid, remote)
+	h.deleteTicket(ctx, tid, remote)
+	h.logSession(audit.ActionCrossDeskSessionEnd, tid, c.userID, remote)
+	h.sendTo(ctx, remote, map[string]any{
+		"type": "user_leave_transmission", "transmission_id": tid, "user_id": c.userID,
+	})
 }
 
 func (h *Hub) handleRevokeReconnect(c *client) {
@@ -840,15 +894,21 @@ func (h *Hub) handlePresence(c *client, msg map[string]any) {
 	ids, _ := msg["devices"].([]any)
 	resp := map[string]any{"type": "presence", "devices": []any{}}
 	list := make([]any, 0, len(ids))
-	h.mu.Lock()
+	lookup := make([]string, 0, len(ids))
+	for _, v := range ids {
+		id, _ := v.(string)
+		if id != "" {
+			lookup = append(lookup, id)
+		}
+	}
+	online := h.onlineMany(h.signalContext(), lookup)
 	for _, v := range ids {
 		id, _ := v.(string)
 		if id == "" {
 			continue
 		}
-		list = append(list, map[string]any{"id": id, "online": h.clients[id] != nil})
+		list = append(list, map[string]any{"id": id, "online": online[id]})
 	}
-	h.mu.Unlock()
 	resp["devices"] = list
 	c.sendJSON(resp)
 }
@@ -909,28 +969,19 @@ func splitIDPassword(raw string) (string, string) {
 	return raw, ""
 }
 
-func authorized(tr *transmission, id string) bool {
-	if tr == nil || id == "" {
-		return false
-	}
-	return tr.host == id || tr.guests[id]
-}
-
-func (h *Hub) issueSessionTicket(tx, guest string, host, guestClient *client) {
+func (h *Hub) issueSessionTicket(ctx context.Context, tx, guest string) {
 	token, err := newNonce()
 	if err != nil {
 		return
 	}
-	key := tx + "\n" + guest
-	h.mu.Lock()
-	h.tickets[key] = &sessionTicket{transmissionID: tx, host: host.userID, guest: guest, token: token}
-	h.mu.Unlock()
+	t := sessionTicket{transmissionID: tx, host: tx, guest: guest, token: token}
+	h.putTicket(ctx, t)
 	msg := map[string]any{
 		"type": "session_ticket", "transmission_id": tx,
-		"host_id": host.userID, "guest_id": guest, "token": token,
+		"host_id": tx, "guest_id": guest, "token": token,
 	}
-	host.sendJSON(msg)
-	guestClient.sendJSON(msg)
+	h.sendTo(ctx, tx, msg)
+	h.sendTo(ctx, guest, msg)
 }
 
 func (h *Hub) handleSessionReport(c *client, msg map[string]any) {
@@ -941,43 +992,27 @@ func (h *Hub) handleSessionReport(c *client, msg map[string]any) {
 	if tx == "" || guest == "" || token == "" {
 		return
 	}
-	key := tx + "\n" + guest
-	h.mu.Lock()
-	t := h.tickets[key]
-	if t == nil || t.token != token || (c.userID != t.host && c.userID != t.guest) {
-		h.mu.Unlock()
+	ctx := h.signalContext()
+	t, ok := h.getTicket(ctx, tx, guest)
+	if !ok || t.token != token || (c.userID != t.host && c.userID != t.guest) {
 		return
 	}
 	if !alive {
-		delete(h.tickets, key)
-		if tr := h.transmissions[tx]; tr != nil {
-			delete(tr.guests, guest)
-		}
-		host := h.clients[t.host]
-		gc := h.clients[t.guest]
-		h.mu.Unlock()
+		h.deleteTicket(ctx, tx, guest)
+		h.leaveTx(ctx, tx, guest)
 		h.logSession(audit.ActionCrossDeskSessionEnd, tx, t.host, guest)
-		if host != nil {
-			host.sendJSON(map[string]any{"type": "user_leave_transmission", "transmission_id": tx, "user_id": guest})
-		}
-		if gc != nil {
-			gc.sendJSON(map[string]any{"type": "user_leave_transmission", "transmission_id": tx, "user_id": t.host})
-		}
+		h.sendTo(ctx, t.host, map[string]any{
+			"type": "user_leave_transmission", "transmission_id": tx, "user_id": guest,
+		})
+		h.sendTo(ctx, t.guest, map[string]any{
+			"type": "user_leave_transmission", "transmission_id": tx, "user_id": t.host,
+		})
 		return
 	}
-	if c.userID == t.host {
-		t.hostReady = true
-	} else {
-		t.guestReady = true
-	}
-	resume := t.hostReady && t.guestReady
-	host := h.clients[t.host]
-	gc := h.clients[t.guest]
-	h.mu.Unlock()
-	if resume && host != nil && gc != nil {
+	if h.setTicketReady(ctx, tx, guest, c.userID) {
 		ack := map[string]any{"type": "session_resumed", "transmission_id": tx, "guest_id": guest}
-		host.sendJSON(ack)
-		gc.sendJSON(ack)
+		h.sendTo(ctx, t.host, ack)
+		h.sendTo(ctx, t.guest, ack)
 	}
 }
 
@@ -999,11 +1034,11 @@ func (h *Hub) Stats() map[string]any {
 		total, online = 0, 0
 	}
 	h.mu.Lock()
-	conns, transmissions := len(h.clients), len(h.transmissions)
+	conns := len(h.clients)
 	h.mu.Unlock()
 	return map[string]any{
 		"devices": total, "online_devices": online,
-		"connections": conns, "transmissions": transmissions,
+		"connections": conns, "transmissions": h.txCount(h.signalContext()),
 		"time": time.Now().UTC().Format(time.RFC3339),
 	}
 }
@@ -1015,50 +1050,36 @@ type SessionView struct {
 	Guests         []string `json:"guests"`
 }
 
-// Sessions 返回活动传输与 guest 列表。
+// Sessions 返回活动传输与 guest 列表（Redis 可用时为全局视图）。
 func (h *Hub) Sessions() []SessionView {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	out := make([]SessionView, 0, len(h.transmissions))
-	for tid, tr := range h.transmissions {
-		guests := make([]string, 0, len(tr.guests))
-		for g := range tr.guests {
-			guests = append(guests, g)
-		}
-		out = append(out, SessionView{TransmissionID: tid, Host: tr.host, Guests: guests})
-	}
-	return out
+	return h.sessions(h.signalContext())
 }
 
 // Kick 断开指定用户连接；host 断开时会由 unregister 通知其 guests。
 func (h *Hub) Kick(id string) bool {
-	h.mu.Lock()
-	c := h.clients[id]
-	h.mu.Unlock()
-	if c == nil {
-		return false
+	if h.kickLocal(id) {
+		return true
 	}
-	c.close()
-	return true
+	if s := h.shared.Load(); s != nil && s.available() {
+		return s.kick(h.signalContext(), id)
+	}
+	return false
 }
 
 // DisconnectGuest 由 host 或管理员断开指定 guest。
 func (h *Hub) DisconnectGuest(transmissionID, guest string) bool {
-	h.mu.Lock()
-	tr := h.transmissions[transmissionID]
-	if tr == nil || !tr.guests[guest] {
-		h.mu.Unlock()
+	ctx := h.signalContext()
+	if !h.isGuest(ctx, transmissionID, guest) {
 		return false
 	}
-	delete(tr.guests, guest)
-	gc := h.clients[guest]
-	host := h.clients[tr.host]
-	h.mu.Unlock()
-	if gc != nil {
-		gc.sendJSON(map[string]any{"type": "user_leave_transmission", "transmission_id": transmissionID, "user_id": tr.host})
-	}
-	if host != nil {
-		host.sendJSON(map[string]any{"type": "user_leave_transmission", "transmission_id": transmissionID, "user_id": guest})
-	}
+	h.leaveTx(ctx, transmissionID, guest)
+	h.deleteTicket(ctx, transmissionID, guest)
+	h.logSession(audit.ActionCrossDeskSessionEnd, transmissionID, transmissionID, guest)
+	h.sendTo(ctx, guest, map[string]any{
+		"type": "user_leave_transmission", "transmission_id": transmissionID, "user_id": transmissionID,
+	})
+	h.sendTo(ctx, transmissionID, map[string]any{
+		"type": "user_leave_transmission", "transmission_id": transmissionID, "user_id": guest,
+	})
 	return true
 }

@@ -380,6 +380,19 @@ func (c *Cache) Enabled() bool {
 	return c.client != nil
 }
 
+// Client 返回底层 Redis 客户端；未启用/未连接时返回 nil。
+//
+// 仅供需要 Pub/Sub 等缓存中间件之外能力的内部组件使用。调用方不得关闭
+// 返回的客户端；设置页切换 Redis 配置后旧客户端会被关闭，使用方应重新获取。
+func (c *Cache) Client() redis.UniversalClient {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.client
+}
+
 // TTL 返回实际生效的缓存时长。
 func (c *Cache) TTL() time.Duration {
 	if c == nil || c.ttl <= 0 {

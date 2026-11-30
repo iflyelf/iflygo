@@ -593,7 +593,7 @@ var baseRegistry = []Item{
 		}},
 
 	// Redis 缓存（可选；单点/集群/哨兵）
-	{Key: "redis.enabled", Group: "Redis 连接配置", Label: "启用 Redis 缓存（读写失败自动降级，不阻塞主流程）", Type: "bool",
+	{Key: "redis.enabled", Group: "Redis 连接配置", Label: "启用 Redis（HTTP 缓存与 CrossDesk 跨副本信令；失败自动降级）", Type: "bool",
 		Get: func(c *config.Config) string { return b2s(c.Redis.Enabled) },
 		Set: func(c *config.Config, v string) { c.Redis.Enabled = v == "true" }},
 	{Key: "redis.mode", Group: "Redis 连接配置", Label: "连接模式", Type: "enum",
@@ -641,7 +641,8 @@ var baseRegistry = []Item{
 		Label: "主机列表缓存秒数（0=同上；上限 300。几万台规模时可调到 60-120）", Type: "int",
 		Get: func(c *config.Config) string { return strconv.Itoa(c.Redis.HostsTTL) },
 		Set: func(c *config.Config, v string) { setInt(&c.Redis.HostsTTL, v) }},
-	{Key: "redis.prefix", Group: "Redis 连接配置", Label: "键前缀（默认 upgrade_mgr:，多环境共用实例时用于隔离）", Type: "string",
+	{Key: "redis.prefix", Group: "Redis 连接配置", Label: "键前缀（默认 upgrade_mgr:，多环境共用实例时用于隔离）",
+		Note: "多副本必须使用相同前缀；CrossDesk 在线状态、成员关系与信令频道都基于该前缀。", Type: "string",
 		Get: func(c *config.Config) string { return c.Redis.Prefix },
 		Set: func(c *config.Config, v string) { c.Redis.Prefix = strings.TrimSpace(v) }},
 

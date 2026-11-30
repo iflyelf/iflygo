@@ -235,3 +235,42 @@ func TestArtifactSettingsWatcherSyncsReplica(t *testing.T) {
 	t.Fatalf("副本 B 未同步：uploads=%d lock_wait=%q repo_wait=%s",
 		snap.Artifact.MaxConcurrentUploads, snap.Artifact.LockWait, repoB.LockWaitDuration())
 }
+
+// TestSettingsWatcherSyncsReplica 通用设置 watcher 应同步非运行时对象的
+// 普通页面设置，并在其它副本恢复默认值时回退。
+func TestSettingsWatcherSyncsReplica(t *testing.T) {
+	db := openSettingsTestDB(t)
+	cfgA := config.Default()
+	cfgB := config.Default()
+	settingsA := setting.NewService(db, cfgA)
+	settingsB := setting.NewService(db, cfgB)
+
+	sb := &ServiceContext{DB: db, Settings: settingsB}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sb.StartSettingsWatcher(ctx, 20*time.Millisecond)
+
+	if _, err := settingsA.Apply(context.Background(), map[string]string{
+		"server.audit_retention_days": "90",
+	}); err != nil {
+		t.Fatalf("副本 A 保存设置失败: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && settingsB.Snapshot().Server.AuditRetentionDays != 90 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := settingsB.Snapshot().Server.AuditRetentionDays; got != 90 {
+		t.Fatalf("副本 B 未同步审计保留天数: %d", got)
+	}
+
+	if err := settingsA.Reset(context.Background(), "server.audit_retention_days"); err != nil {
+		t.Fatalf("恢复默认值失败: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && settingsB.Snapshot().Server.AuditRetentionDays != 180 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := settingsB.Snapshot().Server.AuditRetentionDays; got != 180 {
+		t.Fatalf("副本 B 未回退默认值: %d", got)
+	}
+}

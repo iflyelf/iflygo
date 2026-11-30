@@ -88,14 +88,12 @@ func main() {
 	handler.StartExternalBinaryPrewarm(ctx, sc)
 	// 主机批量删除作业：后台按批执行，页面刷新/切换页签不中断。
 	handler.StartHostDeleteJobs(ctx, sc)
-	// 其他副本在页面保存的制品上传配置：当前实例由保存请求立即热更新，
-	// 其他副本通过 5 秒轮询同步，无需重启。
-	sc.StartArtifactSettingsWatcher(ctx, 5*time.Second)
-	sc.StartAISettingsWatcher(ctx)
+	// 页面设置多副本同步：当前实例保存后立即生效，其他副本 5 秒内同步；
+	// 涉及 Redis / Consul / 制品 / TCP 中继的变更会触发对应热重载。
+	sc.StartSettingsWatcher(ctx, 5*time.Second)
 	// TCP 中继：默认自动启用（控制面端口 +1），模式/地址/令牌支持页面与配置文件热更新。
 	sc.ReloadTCPRelay(ctx)
 	defer sc.Relay.Stop()
-	sc.StartRelaySettingsWatcher(ctx, 5*time.Second)
 	// 配置文件热加载：TCP 中继即时生效，其余变更提示需重启。
 	go watchConfigFile(ctx, *configFile, sc)
 	sc.StartUserFieldSync(ctx)
@@ -109,6 +107,10 @@ func main() {
 	registerTunnelRoutes(mux, sc)
 	// CrossDesk 原生信令（可选，与外部 CrossDesk Server 二选一）
 	registerCrossDeskRoutes(mux, sc)
+	if sc.CrossDesk != nil {
+		sc.CrossDesk.Start(ctx)
+		defer sc.CrossDesk.Close()
+	}
 	// 远程访问（DDNSTO）与远程管理套件（Liaison）
 	if sc.Liaison != nil {
 		reqAuth := func(h http.HandlerFunc) http.Handler {
@@ -491,6 +493,7 @@ func registerCrossDeskRoutes(mux *http.ServeMux, sc *svc.ServiceContext) {
 		return c.Enabled && c.NativeSignaling
 	}, log.Default())
 	sc.CrossDesk = hub
+	hub.SetCache(sc.GetCache())
 	hub.SetAudit(sc.Audit)
 	mux.HandleFunc(path, hub.ServeWS)
 	mux.HandleFunc("/crossdesk/stats", hub.ServeStats)

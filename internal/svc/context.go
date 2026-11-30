@@ -254,7 +254,12 @@ func (s *ServiceContext) ReloadCache() {
 		return
 	}
 	snap := s.Settings.Snapshot()
-	if old := s.cacheRef.Swap(buildCache(&snap.Redis)); old != nil {
+	newCache := buildCache(&snap.Redis)
+	old := s.cacheRef.Swap(newCache)
+	if s.CrossDesk != nil {
+		s.CrossDesk.ReloadShared(newCache)
+	}
+	if old != nil {
 		old.Close()
 	}
 }
@@ -386,6 +391,60 @@ func (s *ServiceContext) StartAISettingsWatcher(ctx context.Context) {
 				if changed, err := s.Settings.SyncFromDB(ctx, keys); err == nil && len(changed) > 0 {
 					log.Printf("🔄 已同步其他副本的 AI 设置: %s", strings.Join(changed, ", "))
 				}
+			}
+		}
+	}()
+}
+
+// StartSettingsWatcher 周期性同步所有页面设置到内存，处理其他副本的变更。
+//
+// 页面保存设置时只对处理请求的副本立即生效；其他副本通过本 watcher 轮询
+// 数据库（默认 5 秒）同步，避免多副本环境修改全局设置后必须逐个重启。
+// 涉及连接/监听器的设置会触发相应的热重载。
+func (s *ServiceContext) StartSettingsWatcher(ctx context.Context, interval time.Duration) {
+	if s == nil || s.Settings == nil || s.DB == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	keys := make([]string, 0, len(setting.Registry))
+	for _, it := range setting.Registry {
+		// Restart 项绑定在启动时的中间件/监听器上，运行期改内存值不会真正生效；
+		// 留给重启时的 Load 统一应用，避免出现「状态已新、路由仍旧」的半生效。
+		if !it.ReadOnly && !it.Restart {
+			keys = append(keys, it.Key)
+		}
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		syncOnce := func() {
+			changed, err := s.Settings.SyncFromDB(ctx, keys)
+			if err != nil || len(changed) == 0 {
+				return
+			}
+			if setting.NeedsConsulReload(changed) {
+				s.ReloadConsul()
+			}
+			if setting.NeedsCacheReload(changed) {
+				s.ReloadCache()
+			}
+			if setting.NeedsArtifactReload(changed) {
+				s.ReloadArtifactSettings()
+			}
+			if setting.NeedsTCPRelayReload(changed) {
+				s.ReloadTCPRelay(ctx)
+			}
+			log.Printf("🔄 已同步其他副本的设置: %s", strings.Join(changed, ", "))
+		}
+		syncOnce()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				syncOnce()
 			}
 		}
 	}()

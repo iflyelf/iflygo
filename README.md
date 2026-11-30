@@ -17,7 +17,7 @@
 - ✅ **跨平台**：`CGO_ENABLED=0` 交叉编译，Linux / Windows / macOS / 树莓派 / NAS
 - ✅ **多种部署**：二进制/systemd（含多副本 HA）、Windows 服务（SCM）、Docker Compose、Nginx 反向代理示例
 - ✅ **移动客户端**：Android APK（完整 VpnService 隧道，兼容 HarmonyOS 4/4.2 及以下）
-- ✅ **远程桌面（CrossDesk）**：独立 CrossDesk Server + Coturn + Web 客户端集成，支持跨平台远控、桌面墙、文件传输、CLI/MCP、可信设备与自托管
+- ✅ **远程桌面（CrossDesk）**：独立 CrossDesk Server + Coturn + Web 客户端集成，支持跨平台远控、桌面墙、文件传输、CLI/MCP、可信设备与自托管；原生信令可选 Redis 多副本
 
 ### 升级控制平台（完整复刻 upgrade_mgr）
 - ✅ 主机清单 / 组件 / 制品 / 升级任务（灰度编排、批次、重试、取消、回滚；创建/预览仅包含在线主机）
@@ -719,7 +719,7 @@ sudo rm -rf /usr/local/bin/iflygo-client /var/lib/iflygo-client
           console-1     console-2     console-3
               └────────────┼────────────┘
                  PostgreSQL（共享）
-                 Redis（可选，共享缓存）
+                 Redis（共享；CrossDesk 跨副本信令必需）
                  S3/OSS 或 NFS（共享制品）
 
   数据面（可多节点）：
@@ -752,9 +752,11 @@ sudo rm -rf /usr/local/bin/iflygo-client /var/lib/iflygo-client
   - 或 NFS 挂载到所有 console 的同一路径（不要各节点本地盘）。
 - 制品上传会按制品键加 PostgreSQL advisory lock，防止并发写同一文件；
   但下载仍直接读存储，所以存储本身必须共享。
-- 建议共享 Redis：
+- 共享 Redis（推荐；CrossDesk 跨副本信令必需）：
   - 多副本共享 HTTP 缓存，避免某个实例写操作后其他实例缓存不失效；
-  - Redis 不可用时自动降级，不会阻塞启动。
+  - CrossDesk 的在线状态、Host/Guest 关系、`session_ticket` 和跨副本消息
+    都依赖 Redis；
+  - Redis 不可用时自动降级，不会阻塞启动，但 CrossDesk 会退回单副本模式。
 - 数据库迁移：启动时自动执行。升级相关表使用 PostgreSQL advisory lock
   串行化；隧道表迁移建议**先启动一个实例完成迁移，再扩容/启动其余实例**。
   滚动升级时一次只更新一个 console，确认 `/ready` 后再继续。
@@ -765,10 +767,10 @@ sudo rm -rf /usr/local/bin/iflygo-client /var/lib/iflygo-client
     多副本可并行且不会重复处理同一行；
   - 外部文件可用性探测等只写 Prometheus 指标的轻量任务每实例各自运行，
     不参与选主。
-- 设置热更新的边界：`tcp_relay.*`、制品上传参数、AI 设置等有跨副本周期同步；
-  其余页面设置保存后只即时作用于当前副本，其他副本需重启后才会从数据库重新加载。
-  多副本环境修改 CrossDesk 开关、安全/客户端策略等全局设置后，请按 10.7
-  逐个重启副本。
+- 页面设置多副本同步：除标记“需重启”的项外，其余可写设置每 5 秒从数据库
+  同步一次，保存后其他副本无需重启。Redis / Consul / 制品 / TCP 中继变更会
+  自动热重载；监听端口、`session_secret`、`cookie_secure` 等需重启项仍按
+  页面提示重启后由启动加载统一生效。
 - 健康检查：`GET /ready`（只校验数据库连通性，不校验 Redis / 制品存储）。
 - PostgreSQL 连接数要按副本数核算：每个 console 默认 `max_open_conns: 50`，
   且连接池会自动抬到至少「`artifact.max_concurrent_uploads` + 4」。
@@ -794,6 +796,9 @@ artifact:
 ```
 
 ##### 10.3 Nginx 多 upstream 示例
+
+完整可复制配置见 `deploy/nginx/iflygo-ha.conf`（HTTP）与
+`deploy/nginx/iflygo-ha-stream.conf`（TCP 中继），下面为关键片段。
 
 ```nginx
 map $http_upgrade $connection_upgrade {
@@ -848,7 +853,8 @@ server {
 }
 ```
 
-CrossDesk 原生信令必须固定到单个 console；在同一个 `server` 块中增加
+启用共享 Redis 后，`/crossdesk/signal` 可以走普通多副本 upstream，无需固定。
+**未启用 Redis 时**必须固定到单个 console，可在同一个 `server` 块中增加
 （示例固定到 console-1，原因见 10.4）：
 
 ```nginx
@@ -867,6 +873,9 @@ location = /crossdesk/signal {
     proxy_send_timeout 86400s;
 }
 ```
+
+> 启用共享 Redis 后，可删除上面的 `location = /crossdesk/signal`，让信令
+> 直接走 `iflygo_console`；未启用 Redis 时才需要固定单副本。
 
 TCP 中继（默认 `tcp_relay.mode: auto` 时，每个 console 监听 `server.port + 1`，
 默认 8091；中继按连接转发，无跨连接状态，LB 可以按连接分发）：
@@ -907,36 +916,47 @@ TCP_RELAY_ADVERTISE=iflygo.example.com:8091
 
 ##### 10.4 CrossDesk / 远程桌面在 HA 下的行为
 
-CrossDesk 原生信令 Hub 是**进程内内存状态**（`internal/crossdesk/hub.go`），
-不会跨副本广播：
+CrossDesk 原生信令有两种运行模式：
 
-- 设备、密码、密钥、加入票据、授权、审计在共享数据库，跨实例一致；
-- 信令连接、在线 Host/Guest、进行中的会话只存在于处理该 WebSocket 的
-  console。`/crossdesk/stats` 的 `devices` 来自共享数据库，而
-  `connections` / `transmissions` 是当前实例的本地值；
-- **Host 与 Guest 必须连到同一个 console** 才能互相发现并建立会话。
-  `ip_hash` 只能保证同一公网 IP 落到同一副本，无法保证分处不同网络的
-  Host 与 Guest 命中同一副本；
-- WebSocket 断开后重连可能落到另一个副本，设备需要重新登录，进行中的
-  会话会中断；
-- 管理页的设备清单来自共享库，但连接/会话统计按实例展示，不是全局聚合。
+**A. 启用共享 Redis（推荐，Host / Guest 可跨副本）**
 
-因此多副本生产部署至少选择一种：
+所有 console 连接同一个 Redis（相同 `mode` / `host` / `db` / `prefix` / 密码）：
 
-1. **推荐：信令路径固定单副本**。在 LB 上为 `/crossdesk/signal` 单独配置
-   一个 upstream（只指向一个 console，或一个仅承载 CrossDesk 的专用 console），
-   其余 Web UI 与 `/api` 仍走多副本。信令地址仍由 `server.external_url` +
-   信令路径推导，客户端无需改动。该 console 故障时信令会中断，重连到其它
-   副本后会话需要重建。
-2. **单副本承载 CrossDesk**：把 CrossDesk 相关流量固定到专用 console，
-   其余控制面多副本。
-3. 接受按实例查看与断线重连（仅适合实验/小规模）。
+```yaml
+redis:
+  enabled: true
+  mode: single          # single / cluster / sentinel 均可
+  host: 10.0.0.20
+  port: 6379
+  db: 0
+  prefix: "iflygo:"
+  password: change-me
+```
 
-按路径固定单副本要求 **L7（HTTP/HTTPS）负载均衡**；纯 L4 无法按路径分流，
-只能让整个入口指向单副本（或改用外部 CrossDesk Server）。
+- 设备、密码、密钥、加入票据、授权、审计在 PostgreSQL；
+- 在线状态（带 90s TTL）、Host/Guest 关系、`session_ticket` 在 Redis；
+- 信令消息通过 Redis Pub/Sub 投递到用户所在副本，**Host 与 Guest 可以在
+  不同 console**；
+- 管理页会话列表与 `/crossdesk/stats` 的 `transmissions` 是全局视图；
+  `connections` 仍是当前实例的本地连接数；`devices` 来自数据库；
+- Redis Pub/Sub 是 **at-most-once**：目标副本宕机/断连瞬间的消息可能丢失，
+  客户端需要重连或重发；presence TTL 为 90s，实例宕机后最多 90s 内仍可能
+  显示在线；
+- `/crossdesk/signal` 可以走普通多副本 upstream，L4/L7 均可，但 LB 必须
+  支持 WebSocket Upgrade 和长连接超时。
 
-如果既不能固定单副本，也不能接受会话中断，建议改用外部 CrossDesk Server
-（关闭原生信令），或暂不在多副本控制面启用 CrossDesk 远控。
+**B. 未启用 Redis（单副本 / 实验）**
+
+- Hub 退化为进程内状态，Host 与 Guest 必须落在同一个 console；
+- LB 必须把 `/crossdesk/signal` 固定到一个 console（L7 路径固定，或整个
+  入口只指向单副本）；
+- WebSocket 重连到其它副本会中断进行中的会话。
+
+> Redis 的 `prefix` 必须所有副本一致，且不要与其它环境共用无前缀的键。
+> Redis 只监听内网/容器网络并设置密码；它保存在线状态与信令路由，
+> 泄露后可被伪造跨副本投递。
+> Redis Cluster 的 Pub/Sub 会按 channel 所在 slot 路由，每个副本只订阅
+> 自己的一个 channel，可直接使用；若使用代理/中间件，请确认其支持 Pub/Sub。
 
 TURN 只是媒体中继，可独立部署多副本 / Coturn 集群（共享同一 `turn_secret`），
 不依赖信令所在实例。
@@ -998,7 +1018,7 @@ systemctl enable --now iflygo-node
 
 ##### 10.6 多区域
 
-- 每个区域独立 console + 数据库 + 数据面，客户端 enroll 到最近区域；
+- 每个区域独立 console + 数据库 + Redis + 数据面，客户端 enroll 到最近区域；
 - 不建议跨高延迟区域共享同一个 PostgreSQL；
 - 跨区域访问通过 edge / DDNSTO / 公网入口，不把 overlay 拉成跨洲大二层。
 
@@ -1028,8 +1048,12 @@ curl -fsS http://10.0.0.12:8090/ready
 # 每个 console 的 TCP 中继监听
 ss -lntp | grep ':8091'
 
-# CrossDesk 统计（需开启 CrossDesk；连接数是当前实例，设备数来自共享库）
+# CrossDesk 统计（需开启 CrossDesk；connections 是当前实例，
+# devices/transmissions 在启用共享 Redis 后为全局视图）
 curl -fsS https://iflygo.example.com/crossdesk/stats
+# 分别直连两个 console 对比 transmissions，应看到相同的全局会话
+curl -fsS http://10.0.0.11:8090/crossdesk/stats
+curl -fsS http://10.0.0.12:8090/crossdesk/stats
 
 # 数据面
 systemctl status iflygo-node
@@ -1392,7 +1416,8 @@ sqlite3 /var/lib/iflygo/iflygo.db ".backup '/var/lib/iflygo/iflygo-$(date +%F).d
 - enroll 401：token 一次性/已过期，在页面重新生成。
 - 多副本：必须使用 PostgreSQL（SQLite 不支持），并统一会话密钥策略
   （全部设置相同 `SESSION_SECRET`，或全部留空由数据库共享）与制品存储；
-  CrossDesk 信令需固定到单副本。详见「方式一 → 10. 多服务端 / 高可用部署」。
+  CrossDesk 跨副本需共享 Redis，未启用时信令必须固定单副本。
+  详见「方式一 → 10. 多服务端 / 高可用部署」。
 - 数据面 443 与 Nginx 冲突：console 与 edge 分机部署，或使用不同 IP/端口。
 
 ---

@@ -35,6 +35,17 @@ client:
 log:
   level: info
 
+# Redis（HTTP 缓存 + CrossDesk 跨副本信令；多副本必须共享同一实例/前缀）
+# 先在 compose 中增加 redis 服务，再把 host 改为服务名（如下面的 redis）。
+# redis:
+#   enabled: true
+#   mode: single
+#   host: redis
+#   port: 6379
+#   db: 0
+#   prefix: "iflygo:"
+#   password: ""
+
 # 数据库可用 DATABASE_URL 环境变量提供；也可显式写在此处：
 # database:
 #   driver: postgres

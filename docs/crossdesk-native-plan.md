@@ -165,7 +165,9 @@ CrossDesk 不是单一服务，而是完整的跨平台远控产品：
 - CLI 管理：`iflygo-client crossdesk status/devices/connect/deskhub`（管理面）；
   - TURN 临时凭据（HMAC-SHA1，兼容 Coturn REST API）；
   - `/crossdesk/stats` 统计；
-  - Hub 并发/连接替换/离线清理测试。
+  - Hub 并发/连接替换/离线清理测试；
+  - Redis 多副本信令：presence/成员/session_ticket 共享 + Pub/Sub 投递，
+    覆盖跨副本 join/offer/answer/leave/session_report/Kick。
 - 迁移 `0021_crossdesk_devices`（PG/SQLite）。
 - 设置项：原生信令开关、信令路径、TURN 主机/端口/密钥/有效期。
 - 路由：`/crossdesk/signal`（WSS）、`/crossdesk/stats`。
