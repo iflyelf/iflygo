@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -21,6 +23,44 @@ type serverNodeReq struct {
 	OverlayIP6 string `json:"overlay_ip6"`
 	PublicHost string `json:"public_host"`
 	PublicPort int    `json:"public_port"`
+}
+
+// normalizeServerNodePublicHost 规范化云服务器公网地址：
+// 支持 IPv4、IPv6（可带方括号）、域名；不接受协议、端口和路径。
+func normalizeServerNodePublicHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSpace(host[1 : len(host)-1])
+	}
+	if host == "" {
+		return "", nil
+	}
+	if net.ParseIP(host) != nil {
+		return host, nil
+	}
+	if len(host) > 253 || strings.Contains(host, "://") ||
+		strings.ContainsAny(host, " /\\\t\r\n") || strings.Contains(host, ":") {
+		return "", fmt.Errorf("public_host 必须是公网 IP/EIP 或域名，不能带协议、端口或路径")
+	}
+	return host, nil
+}
+
+// validateServerNodeEndpoint 要求 lighthouse/relay/edge 必须提供可用于
+// 隧道映射的公网地址与端口：客户端会把 overlay IP 对应到该公网 endpoint。
+func validateServerNodeEndpoint(roles, host string, port int) error {
+	r := strings.ToLower(strings.TrimSpace(roles))
+	needsPublic := strings.Contains(r, "lighthouse") ||
+		strings.Contains(r, "relay") || strings.Contains(r, "edge")
+	if host == "" {
+		if needsPublic {
+			return fmt.Errorf("lighthouse/relay/edge 节点必须填写云服务器公网 IP/EIP 或域名（public_host）")
+		}
+		return nil
+	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("已填写 public_host 时 public_port 必须在 1-65535")
+	}
+	return nil
 }
 
 // ListServerNodes 列出服务端节点。
@@ -65,6 +105,16 @@ func CreateServerNode(sc *svc.ServiceContext) http.HandlerFunc {
 			return
 		}
 		req.Name = name
+		publicHost, herr := normalizeServerNodePublicHost(req.PublicHost)
+		if herr != nil {
+			httpx.Fail(w, http.StatusBadRequest, herr.Error())
+			return
+		}
+		if err := validateServerNodeEndpoint(req.Roles, publicHost, req.PublicPort); err != nil {
+			httpx.Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.PublicHost = publicHost
 		net, err := getNetwork(sc, req.NetworkID)
 		if err != nil {
 			httpx.Fail(w, http.StatusNotFound, "网络不存在")
@@ -190,10 +240,18 @@ func UpdateServerNode(sc *svc.ServiceContext) http.HandlerFunc {
 		if region == "" {
 			region = row.Region
 		}
-		host := strings.TrimSpace(req.PublicHost)
+		host, herr := normalizeServerNodePublicHost(req.PublicHost)
+		if herr != nil {
+			httpx.Fail(w, http.StatusBadRequest, herr.Error())
+			return
+		}
 		port := req.PublicPort
 		if port == 0 {
 			port = row.PublicPort
+		}
+		if err := validateServerNodeEndpoint(roles, host, port); err != nil {
+			httpx.Fail(w, http.StatusBadRequest, err.Error())
+			return
 		}
 
 		ip4, ip6 := row.OverlayIP4, row.OverlayIP6

@@ -1,7 +1,8 @@
 package handler
 
 import (
-	"fmt"
+	"net"
+	"strconv"
 	"strings"
 
 	"github.com/iflyelf/iflygo/internal/configgen"
@@ -27,7 +28,10 @@ func loadLighthouses(sc *svc.ServiceContext, networkID int64) (hosts []string, s
 		if host == "" || port <= 0 {
 			continue
 		}
-		endpoint := fmt.Sprintf("%s:%d", host, port)
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+		endpoint := net.JoinHostPort(host, strconv.Itoa(port))
 		if ip4 != "" {
 			hosts = append(hosts, ip4)
 			staticMap[ip4] = append(staticMap[ip4], endpoint)

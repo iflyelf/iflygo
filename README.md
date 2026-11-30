@@ -200,6 +200,12 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/iflygo-client ./cmd/cli
 
 ### 方式一：二进制部署（Linux systemd，推荐）
 
+> **云服务器要求**：控制面与数据面节点运行在云服务器上。控制面通过公网
+> LB/EIP 暴露；`lighthouse` / `relay` / `edge` 必须拥有公网 IP/EIP（或 1:1 NAT）。
+> 控制台里的 `overlay_ip4/6` 是**隧道 IP**，`public_host:public_port` 是同一台
+> 云服务器的**公网入口**，两者一一对应；不要把内网 IP 或容器 Service 名填进
+> `public_host`（除非客户端也只在同一 VPC）。详见 10.5。
+
 #### 0. 发布产物与校验
 
 | 文件 | 用途 |
@@ -714,16 +720,18 @@ sudo rm -rf /usr/local/bin/iflygo-client /var/lib/iflygo-client
 ##### 10.1 拓扑
 
 ```text
-                    DNS / L4/L7 LB :443
+              公网 DNS / L4/L7 LB :443（EIP）
               ┌────────────┼────────────┐
-          console-1     console-2     console-3
+        console-1       console-2       console-3
+        （云服务器）    （云服务器）    （云服务器）
               └────────────┼────────────┘
                  PostgreSQL（共享）
                  Redis（共享；CrossDesk 跨副本信令必需）
                  S3/OSS 或 NFS（共享制品）
 
-  数据面（可多节点）：
+  数据面（云服务器，每台一个公网 IP/EIP）：
   lighthouse × N   relay × N   edge × N   gateway × N
+  overlay IP  ←→  public_host:public_port（控制台维护映射）
 ```
 
 ##### 10.2 控制面多实例要求
@@ -965,12 +973,34 @@ TURN 只是媒体中继，可独立部署多副本 / Coturn 集群（共享同�
 > console 独立完成；连接断开即结束，不要求跨副本共享状态，但 LB 必须支持
 > Upgrade 且空闲超时足够长。
 
-##### 10.5 数据面多节点
+##### 10.5 数据面多节点（云服务器 + 公网 IP ↔ 隧道 IP）
+
+数据面节点应部署在**带公网 IP/EIP 的云服务器**上（或 1:1 NAT 映射到公网）。
+控制台创建节点时，把同一台云服务器的两个地址对应起来：
+
+| 云服务器 | 角色 | 隧道 IP（overlay） | 公网 IP/EIP（`public_host`） | 端口（`public_port`） |
+|---|---|---|---|---|
+| node-a | lighthouse | `10.77.0.1` | `203.0.113.10` | `6688/UDP` |
+| node-b | relay | `10.77.0.2` | `203.0.113.11` | `6688/UDP` |
+| node-c | edge | `10.77.0.3` | `203.0.113.12` | `443/TCP` |
+
+- `overlay_ip4/6` 留空自动分配；它是**隧道内地址**，不是云服务器网卡 IP。
+- `public_host` 必须是云服务器**公网 IP/EIP 或域名**；`public_port` 是安全组/
+  防火墙放通的端口。
+- 控制台把 `隧道 IP → public_host:public_port` 写入 lighthouse 的
+  `static_host_map`，客户端/其它节点靠这个映射找到该节点。
+- 云服务器只有内网 IP + NAT 时，填 NAT 后的公网 EIP，并把公网端口映射到节点
+  实际监听端口。
+- 不要把控制面内网地址、K8s Service 名或容器名填进 `public_host`；公网客户端
+  无法解析。仅当所有客户端都在同一 VPC 时才可使用内网地址。
+- 每台节点按角色放通安全组；同一台机器跑多个角色时端口不要冲突。
+- 控制台会拒绝 `lighthouse` / `relay` / `edge` 缺少 `public_host` 或
+  `public_port` 的创建/编辑请求，避免生成不可达的 `static_host_map`。
 
 每个数据面节点独立安装二进制，不需要数据库：
 
-1. 控制台 **隧道 → 服务端节点** 创建节点，填写角色
-   （`lighthouse` / `relay` / `edge` / `gateway`）与 `public_host` / `public_port`；
+1. 控制台 **隧道 → 服务端节点** 创建节点，按上表填写角色、隧道 IP 与
+   公网 IP/EIP、公网端口；
 2. 下载该节点配置包，保存为：
 
 ```text
@@ -1178,6 +1208,10 @@ docker run -d --name iflygo-client \
 ---
 
 ### 方式三：数据面节点（lighthouse / relay / edge / gateway）
+
+> 节点应部署在带公网 IP/EIP 的云服务器上。`public_host` 填云服务器公网
+> IP/EIP 或域名，`public_port` 填安全组放通的端口；`overlay_ip4/6` 是隧道 IP。
+> 两者一一对应，控制台会据此生成 `static_host_map`。
 
 > 数据面节点使用 `-role <角色> -overlay-config ...` 启动时进入**纯数据面模式**：
 > 不连接数据库、不启动 8090 控制面，只运行 Nebula/Edge。需要同时提供控制面时，

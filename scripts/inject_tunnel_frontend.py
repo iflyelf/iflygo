@@ -843,8 +843,8 @@ TUNNEL_JS = r'''
     var region = tunnelInput({ placeholder: '区域（可选）' });
     var ip4 = tunnelInput({ placeholder: 'overlay IPv4（留空自动）' });
     var ip6 = tunnelInput({ placeholder: 'overlay IPv6（留空自动）' });
-    var host = tunnelInput({ placeholder: '公网 host' });
-    var port = tunnelInput({ placeholder: '公网端口', type: 'number' });
+    var host = tunnelInput({ placeholder: '公网 IP / EIP 或域名' });
+    var port = tunnelInput({ placeholder: '公网端口（安全组放通）', type: 'number' });
     tunnelFormModal({
       title: '新建服务端节点',
       fields: [
@@ -852,10 +852,10 @@ TUNNEL_JS = r'''
         { label: '名称', input: name },
         { label: '角色', input: roles },
         { label: '区域', input: region },
-        { label: 'overlay IPv4', input: ip4 },
-        { label: 'overlay IPv6', input: ip6 },
-        { label: '公网 host', input: host },
-        { label: '公网端口', input: port }
+        { label: 'overlay IPv4（隧道 IP）', input: ip4, hint: '留空自动分配；该地址会映射到下面的公网 IP。' },
+        { label: 'overlay IPv6（隧道 IP）', input: ip6 },
+        { label: '公网 IP / EIP', input: host, hint: '云服务器公网 IP/EIP 或域名；控制台生成“隧道 IP → 公网 endpoint”映射。' },
+        { label: '公网端口（安全组放通）', input: port, hint: 'lighthouse/relay 常用 UDP 4242/6688；edge 为 443。' }
       ],
       submitText: '创建节点',
       focus: name,
@@ -883,10 +883,10 @@ TUNNEL_JS = r'''
         { label: '名称', input: name },
         { label: '角色', input: roles },
         { label: '区域', input: region },
-        { label: 'overlay IPv4', input: ip4 },
-        { label: 'overlay IPv6', input: ip6 },
-        { label: '公网 host', input: host },
-        { label: '公网端口', input: port }
+        { label: 'overlay IPv4（隧道 IP）', input: ip4 },
+        { label: 'overlay IPv6（隧道 IP）', input: ip6 },
+        { label: '公网 IP / EIP', input: host },
+        { label: '公网端口（安全组放通）', input: port }
       ],
       submitText: '保存',
       focus: name,
@@ -900,13 +900,19 @@ TUNNEL_JS = r'''
     });
   }
 
+  function tunnelPublicEndpoint(n) {
+    var host = n.public_host || '';
+    if (host.indexOf(':') >= 0 && host.charAt(0) !== '[') { host = '[' + host + ']'; }
+    return host + (n.public_port ? ':' + n.public_port : '');
+  }
+
   function tunnelServerNodesView() {
     var rows = state.tunnelServerNodes.map(function (n) {
       return h('tr', {}, [
         h('td', { class: 'tunnel-name' }, [n.name || '']),
         h('td', { class: 'tunnel-wrap' }, [n.roles || '']),
         h('td', {}, [n.overlay_ip4 || '—']),
-        h('td', { class: 'tunnel-wrap' }, [(n.public_host || '') + (n.public_port ? ':' + n.public_port : '')]),
+        h('td', { class: 'tunnel-wrap' }, [tunnelPublicEndpoint(n)]),
         h('td', { class: 'tunnel-wrap' }, [n.health || 'unknown']),
         h('td', {}, [h('div', { class: 'tunnel-actions' }, [
           h('button', { class: 'btn sm primary', onclick: function () { tunnelOpenServerNodeEdit(n); } }, ['编辑']),
