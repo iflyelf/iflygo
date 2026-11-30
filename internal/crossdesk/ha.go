@@ -69,6 +69,15 @@ func (h *Hub) ReloadShared(c *cache.Cache) {
 	}
 }
 
+// WaitSharedReady 等待 Redis 订阅建立；仅用于测试/启动自检。
+func (h *Hub) WaitSharedReady(ctx context.Context) bool {
+	s := h.shared.Load()
+	if s == nil {
+		return false
+	}
+	return s.waitReady(ctx)
+}
+
 func (h *Hub) runContext() context.Context {
 	h.runMu.RLock()
 	defer h.runMu.RUnlock()

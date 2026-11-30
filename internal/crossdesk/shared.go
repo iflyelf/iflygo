@@ -33,10 +33,12 @@ type sharedStore struct {
 	hub        *Hub
 	instanceID string
 
-	mu     sync.Mutex
-	ctx    context.Context
-	cancel context.CancelFunc
-	ps     *redis.PubSub
+	mu        sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	ps        *redis.PubSub
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 type busEnvelope struct {
@@ -50,7 +52,7 @@ func newSharedStore(c *cache.Cache, hub *Hub) *sharedStore {
 	if err != nil {
 		instanceID = "instance-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	}
-	return &sharedStore{cache: c, hub: hub, instanceID: instanceID}
+	return &sharedStore{cache: c, hub: hub, instanceID: instanceID, ready: make(chan struct{})}
 }
 
 func (s *sharedStore) available() bool {
@@ -87,6 +89,18 @@ func (s *sharedStore) start(ctx context.Context) {
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.mu.Unlock()
 	go s.subscribeLoop()
+}
+
+func (s *sharedStore) waitReady(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	select {
+	case <-s.ready:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (s *sharedStore) close() {
@@ -144,6 +158,7 @@ func (s *sharedStore) subscribeLoop() {
 			s.sleep(ctx, 2*time.Second)
 			continue
 		}
+		s.readyOnce.Do(func() { close(s.ready) })
 
 		ch := ps.Channel(redis.WithChannelSize(128))
 		reconnect := false

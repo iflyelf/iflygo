@@ -50,8 +50,11 @@ func TestSignalingAcrossReplicas(t *testing.T) {
 	h2.Start(ctx)
 	defer h1.Close()
 	defer h2.Close()
-	// 等待两个副本完成 SUBSCRIBE。
-	time.Sleep(200 * time.Millisecond)
+	readyCtx, readyCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer readyCancel()
+	if !h1.WaitSharedReady(readyCtx) || !h2.WaitSharedReady(readyCtx) {
+		t.Fatalf("两个副本的 Redis 订阅未就绪")
+	}
 
 	srv1 := httptest.NewServer(http.HandlerFunc(h1.ServeWS))
 	defer srv1.Close()
