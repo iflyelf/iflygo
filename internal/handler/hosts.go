@@ -137,7 +137,114 @@ func hostListFilter(s *svc.ServiceContext, r *http.Request) (string, []any, int)
 		args = append(args, statusFilter)
 		i++
 	}
+
+	// upgrade_status：success/failed 看最近一次自升级指令；
+	// none 与「Agent 版本分布」的旧版本统计同口径（构建哈希/版本 vs 目标二进制）。
+	if ups := filterValues(r, "upgrade_status"); len(ups) > 0 {
+		latest := "(SELECT c.status FROM commands c " +
+			"WHERE c.agent_id = h.agent_id AND c.type='self_update' " +
+			"ORDER BY c.id DESC LIMIT 1)"
+		parts := make([]string, 0, len(ups))
+		for _, up := range ups {
+			switch up {
+			case "success":
+				parts = append(parts, "COALESCE(h.agent_id,'')<>'' AND "+latest+" = 'success'")
+			case "failed":
+				parts = append(parts, "COALESCE(h.agent_id,'')<>'' AND "+latest+
+					" IN ('failed','timeout','canceled','rolled_back','expired')")
+			case "none":
+				cond, outArgs, next := hostOutdatedCondition(s, i)
+				parts = append(parts, cond)
+				args = append(args, outArgs...)
+				i = next
+			}
+		}
+		if len(parts) > 0 {
+			where = append(where, "("+strings.Join(parts, " OR ")+")")
+		}
+	}
 	return " WHERE " + strings.Join(where, " AND "), args, i
+}
+
+// filterValues 解析多选筛选参数：兼容重复参数与逗号分隔，去空去重。
+func filterValues(r *http.Request, key string) []string {
+	out := make([]string, 0, 2)
+	seen := make(map[string]bool)
+	for _, raw := range r.URL.Query()[key] {
+		for _, v := range strings.Split(raw, ",") {
+			v = strings.TrimSpace(v)
+			if v == "" || seen[v] {
+				continue
+			}
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// hostOutdatedCondition 返回与 AgentStats 同口径的「旧版本」条件：
+// 主机上报的构建哈希/版本是否匹配当前目标 Agent 二进制。
+func hostOutdatedCondition(s *svc.ServiceContext, start int) (string, []any, int) {
+	resolver := agentUpdateResolver(s)
+	type target struct {
+		osName, arch, variant, hash string
+	}
+	targets := make([]target, 0, 12)
+	for _, osName := range []string{"linux", "windows"} {
+		arches := []string{"amd64", "arm64", "arm", "386"}
+		variants := []string{"", "legacy"}
+		if osName == "windows" {
+			arches = []string{"amd64", "arm64"}
+			variants = []string{""}
+		}
+		for _, arch := range arches {
+			for _, variant := range variants {
+				t, err := resolver.ResolveOS(osName, arch, variant, "")
+				if err != nil {
+					continue
+				}
+				targets = append(targets, target{osName, arch, variant, t.SHA256})
+			}
+		}
+	}
+
+	args := make([]any, 0, len(targets)*4+1)
+	i := start
+	ph := func(v string) string {
+		p := "$" + strconv.Itoa(i)
+		i++
+		args = append(args, v)
+		return p
+	}
+
+	osExpr := "CASE WHEN lower(COALESCE(NULLIF(h.os_family,''), h.os_type, ''))='windows' THEN 'windows' ELSE 'linux' END"
+	archExpr := "lower(COALESCE(h.arch,''))"
+	variantExpr := "CASE WHEN COALESCE(h.agent_build_variant,'')='' AND COALESCE(h.kernel,'') LIKE '2.%' " +
+		"THEN 'legacy' ELSE COALESCE(h.agent_build_variant,'') END"
+	hashExpr := "lower(COALESCE(h.agent_build_hash,''))"
+	versionExpr := "COALESCE(NULLIF(h.agent_build_version,''), h.agent_version, '')"
+	versionMatch := versionExpr + " <> '' AND " + hashExpr + " <> '' AND " +
+		versionExpr + " = " + ph(strings.TrimSpace(resolver.Version))
+
+	var latest string
+	if len(targets) == 0 {
+		latest = "(" + versionMatch + ")"
+	} else {
+		hasCases := make([]string, 0, len(targets))
+		matches := make([]string, 0, len(targets))
+		for _, t := range targets {
+			key := osExpr + "=" + ph(t.osName) + " AND " +
+				archExpr + "=" + ph(t.arch) + " AND " +
+				variantExpr + "=" + ph(t.variant)
+			hasCases = append(hasCases, "WHEN "+key+" THEN 1")
+			matches = append(matches, "("+key+" AND "+hashExpr+"="+ph(t.hash)+")")
+		}
+		hasTarget := "CASE " + strings.Join(hasCases, " ") + " ELSE 0 END"
+		latest = "((" + hasTarget + "=1 AND (" + strings.Join(matches, " OR ") + ")) OR (" +
+			hasTarget + "=0 AND " + versionMatch + "))"
+	}
+	return "(COALESCE(h.agent_id,'')<>'' AND NOT (" + latest + "))", args, i
 }
 
 // ListHosts 主机列表，支持关键字与分组过滤（?q=&app_code=&os_family=&page=&size=）。
