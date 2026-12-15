@@ -12,7 +12,22 @@ ExecStart=/usr/local/bin/iflygo-client run \
   --config /etc/iflygo/client.yaml
 Restart=always
 RestartSec=3
-LimitNOFILE=65535
+
+# 标准输出/错误日志：统一交给 journald，使用 journalctl -u iflygo-client 查看
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=iflygo-client
+
+# ***** 资源限制（与 upgrade_mgr 的 systemd 模板对齐）*****
+# 系统任务数限制
+TasksMax=infinity
+# 核心转储限制
+LimitCORE=infinity
+# 打开文件数限制
+LimitNOFILE=infinity
+# 进程数限制
+LimitNPROC=infinity
+
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=true

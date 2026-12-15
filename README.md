@@ -309,7 +309,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/iflygo-client ./cmd/cli
 | `checksums.txt` | 二进制/客户端制品的 SHA256（Android 见上一行） |
 
 ```bash
-PROXY="https://proxy.xiaonuo.live/?url="
+PROXY="https://proxy.xiaonuo.live/proxy?url="
 BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
 # 国内默认走代理；海外可改为 DOWNLOAD="$BASE"
 DOWNLOAD="${PROXY}${BASE}"
@@ -328,7 +328,7 @@ sha256sum -c checksums.txt --ignore-missing
 ```bash
 # 按需替换 ARCH：amd64 / arm64 / arm
 ARCH=amd64
-PROXY="https://proxy.xiaonuo.live/?url="
+PROXY="https://proxy.xiaonuo.live/proxy?url="
 BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
 # 国内默认走代理；海外可改为 DOWNLOAD="$BASE"
 DOWNLOAD="${PROXY}${BASE}"
@@ -351,7 +351,7 @@ install -m 0755 "/tmp/iflygo-client-linux-${ARCH}" /usr/local/bin/iflygo-client
 /usr/local/bin/iflygo-client version
 ```
 
-> 国内默认使用代理前缀 `https://proxy.xiaonuo.live/?url=`；该域名使用可信证书，
+> 国内默认使用代理前缀 `https://proxy.xiaonuo.live/proxy?url=`；该域名使用可信证书，
 > 无需跳过 TLS 校验。海外可改为直连 `DOWNLOAD="$BASE"`。
 > Release 页面同时提供「国内代理下载」与「GitHub 直连」两列链接。
 
@@ -451,8 +451,8 @@ SERVER_EXTERNAL_URL=https://iflygo.example.com
 # 客户端自动升级（页面「设置 → 客户端升级」也可配置，页面优先）
 CLIENT_UPDATE_ENABLED=true
 # 国内无法直连 GitHub 时，清单与制品也走代理：
-CLIENT_UPDATE_MANIFEST_URL=https://proxy.xiaonuo.live/?url=https://github.com/iflyelf/iflygo/releases/latest/download/iflygo-client-manifest.json
-CLIENT_UPDATE_BASE_URL=https://proxy.xiaonuo.live/?url=https://github.com/iflyelf/iflygo/releases/latest/download
+CLIENT_UPDATE_MANIFEST_URL=https://proxy.xiaonuo.live/proxy?url=https://github.com/iflyelf/iflygo/releases/latest/download/iflygo-client-manifest.json
+CLIENT_UPDATE_BASE_URL=https://proxy.xiaonuo.live/proxy?url=https://github.com/iflyelf/iflygo/releases/latest/download
 # 海外直连示例：
 # CLIENT_UPDATE_MANIFEST_URL=https://github.com/iflyelf/iflygo/releases/latest/download/iflygo-client-manifest.json
 # CLIENT_UPDATE_BASE_URL=https://github.com/iflyelf/iflygo/releases/latest/download
@@ -476,6 +476,12 @@ journalctl -u iflygo-server -f
 
 > 仅部署 console 时，可从 service 文件删除 `AmbientCapabilities` / `CapabilityBoundingSet`。
 > 数据面角色（lighthouse/relay/edge/gateway）需要 `CAP_NET_ADMIN`，edge 绑定 443 需要 `CAP_NET_BIND_SERVICE`。
+>
+> systemd 模板已与 upgrade_mgr 对齐：标准输出/错误统一写入 journald
+> （`StandardOutput=journal` / `StandardError=journal`），并设置
+> `TasksMax=infinity`、`LimitCORE=infinity`、`LimitNOFILE=infinity`、
+> `LimitNPROC=infinity`。若发行版或安全基线要求更严格，可用
+> `systemctl edit iflygo-server` 通过 drop-in 下调，无需修改主 unit。
 
 #### 5. 接入 Linux 客户端
 
@@ -541,7 +547,7 @@ iflygo-client config --state-dir /var/lib/iflygo-client
 3. 以管理员身份打开 PowerShell：
 
 ```powershell
-$proxy = "https://proxy.xiaonuo.live/?url="
+$proxy = "https://proxy.xiaonuo.live/proxy?url="
 $base = "https://github.com/iflyelf/iflygo/releases/latest/download"
 $download = "$proxy$base"
 $zip = Join-Path $env:TEMP "iflygo-client-windows-amd64.zip"
@@ -572,7 +578,7 @@ Set-Location "$env:TEMP\iflygo-client-windows-amd64"
 ```bash
 # 按需替换 ARCH：amd64 / arm64
 ARCH=arm64
-PROXY="https://proxy.xiaonuo.live/?url="
+PROXY="https://proxy.xiaonuo.live/proxy?url="
 BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
 # 国内默认走代理；海外可改为 DOWNLOAD="$BASE"
 DOWNLOAD="${PROXY}${BASE}"
@@ -663,7 +669,7 @@ sudo iflygo-client run --state-dir /var/lib/iflygo-client --auto-update
 手动部署 Linux 主机端：
 
 ```bash
-PROXY="https://proxy.xiaonuo.live/?url="
+PROXY="https://proxy.xiaonuo.live/proxy?url="
 BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
 # 国内默认走代理；海外可改为 DOWNLOAD="$BASE"
 DOWNLOAD="${PROXY}${BASE}"
@@ -690,7 +696,17 @@ ExecStart=/usr/local/bin/iflygo-client crossdesk host \
   --auto-update
 Restart=always
 RestartSec=3
-LimitNOFILE=65535
+
+# 标准输出/错误日志：统一交给 journald
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=iflygo-crossdesk
+
+# ***** 资源限制（与 upgrade_mgr 的 systemd 模板对齐）*****
+TasksMax=infinity
+LimitCORE=infinity
+LimitNOFILE=infinity
+LimitNPROC=infinity
 
 [Install]
 WantedBy=multi-user.target
@@ -725,7 +741,7 @@ journalctl -u iflygo-crossdesk -f
 ```bash
 # 1. 备份数据库与 /var/lib/iflygo（CA、制品）
 # 2. 下载并校验新版本
-PROXY="https://proxy.xiaonuo.live/?url="
+PROXY="https://proxy.xiaonuo.live/proxy?url="
 BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
 DOWNLOAD="${PROXY}${BASE}"   # 海外可改为 DOWNLOAD="$BASE"
 cd /tmp
@@ -805,6 +821,31 @@ sudo rm -rf /usr/local/bin/iflygo-client /var/lib/iflygo-client
 #### 10. 多服务端 / 高可用部署（二进制）
 
 适用于控制面多副本 + 多数据面节点的生产拓扑。
+
+**二进制下载（单机 / 高可用通用）**
+
+单机版和高可用版使用同一个 `iflygo-server` 发布包；高可用时每台云服务器
+分别下载同版本、同架构的包。国内默认走代理：
+
+```bash
+PROXY="https://proxy.xiaonuo.live/proxy?url="
+BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
+# 国内默认走代理；海外可改为 DOWNLOAD="$BASE"
+DOWNLOAD="${PROXY}${BASE}"
+
+# 按云服务器架构选择：amd64 / arm64 / arm
+ARCH=amd64
+cd /tmp
+wget -q -c -O "iflygo-server-linux-${ARCH}.tar.gz" \
+  "${DOWNLOAD}/iflygo-server-linux-${ARCH}.tar.gz"
+wget -q -c -O /tmp/checksums.txt "${DOWNLOAD}/checksums.txt"
+sha256sum -c /tmp/checksums.txt --ignore-missing
+tar -xzf "iflygo-server-linux-${ARCH}.tar.gz"
+```
+
+> 单机版：一台云服务器运行 `console`（可加 `lighthouse,relay`），使用本地
+> PostgreSQL 或 SQLite。高可用版：每台 console / 数据面节点都执行上面的下载，
+> 统一版本后按 `10.2`～`10.5` 配置共享数据库、Redis、制品存储与公网隧道映射。
 
 ##### 10.1 拓扑
 
@@ -1486,7 +1527,7 @@ docker compose up -d
   - `iflygo-android-sha256.txt`（全部 APK 校验和）
 - **下载**（按设备 ABI 选择，旧设备/不确定时用 universal）：
   ```bash
-  PROXY="https://proxy.xiaonuo.live/?url="
+  PROXY="https://proxy.xiaonuo.live/proxy?url="
   BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
   # 国内默认走代理；海外可改为 DOWNLOAD="$BASE"
   DOWNLOAD="${PROXY}${BASE}"

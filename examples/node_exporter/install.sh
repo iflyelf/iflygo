@@ -21,7 +21,7 @@
 # 环境变量（均可选）：
 #   NODE_EXPORTER_ARCH     目标架构，默认自动执行 uname -m
 #   NODE_EXPORTER_VERSION  版本，默认 latest
-#   NODE_EXPORTER_PROXY    下载代理前缀，默认 https://proxy.xiaonuo.live/?url=
+#   NODE_EXPORTER_PROXY    下载代理前缀，默认 https://proxy.xiaonuo.live/proxy?url=
 #   NODE_EXPORTER_BASE     下载基础 URL，默认 GitHub iflyelf release 地址
 #   UPGRADE_MGR_EXTERNAL_URL  服务端 external_url（服务端下发任务时注入），示例脚本
 #                          动态读取，不再硬编码平台地址
@@ -29,7 +29,7 @@
 #                          平台 /api/external/binary/node-exporter-linux-<arch>（仅 latest）
 #
 # 平台命令任务示例（卸载）：
-#   url='https://proxy.xiaonuo.live/?url=https://raw.githubusercontent.com/iflyelf/upgrade_mgr/main/examples/node_exporter/install.sh'
+#   url='https://proxy.xiaonuo.live/proxy?url=https://raw.githubusercontent.com/iflyelf/upgrade_mgr/main/examples/node_exporter/install.sh'
 #   f=$(mktemp /tmp/node_exporter-install.XXXXXX.sh)
 #   curl -fsSL "$url" -o "$f" && bash "$f" uninstall; rc=$?; rm -f "$f"; exit $rc
 #   标准输入填 Y\n（或给脚本追加 -y）。
@@ -164,7 +164,7 @@ elif command -v initctl >/dev/null 2>&1 && [ -d /etc/init ]; then
   INIT_LABEL="upstart（使用 /etc/init.d 脚本）"
 fi
 
-PROXY="${NODE_EXPORTER_PROXY:-https://proxy.xiaonuo.live/?url=}"
+PROXY="${NODE_EXPORTER_PROXY:-https://proxy.xiaonuo.live/proxy?url=}"
 BASE="${NODE_EXPORTER_BASE:-https://github.com/iflyelf/node_exporter/releases/download/${VERSION}}"
 INSTALL_DIR="/opt/monitor/exporter"
 BIN_FILE="${INSTALL_DIR}/node_exporter"

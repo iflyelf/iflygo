@@ -123,7 +123,7 @@ try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } 
 $ServiceName = 'windows_exporter'
 $DisplayName = 'windows_exporter'
 $FirewallRule = "windows_exporter (TCP $ListenPort)"
-$ProxyPrefix = 'https://proxy.xiaonuo.live/?url='
+$ProxyPrefix = 'https://proxy.xiaonuo.live/proxy?url='
 if ($env:WINDOWS_EXPORTER_PROXY) { $ProxyPrefix = $env:WINDOWS_EXPORTER_PROXY }
 if ($env:WINDOWS_EXPORTER_VERSION) { $Version = $env:WINDOWS_EXPORTER_VERSION }
 if ($env:WINDOWS_EXPORTER_FLAVOR) { $Flavor = $env:WINDOWS_EXPORTER_FLAVOR }

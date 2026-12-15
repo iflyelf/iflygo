@@ -270,7 +270,7 @@ jobs:
           else:
               rel = f"https://github.com/{repo}/releases/download/{tag}"
               history = f"https://github.com/{repo}/releases/tag/{tag}"
-          proxy = "https://proxy.xiaonuo.live/?url="
+          proxy = "https://proxy.xiaonuo.live/proxy?url="
 
           assets = [
               ("服务端 Linux amd64", "iflygo-server-linux-amd64.tar.gz"),
