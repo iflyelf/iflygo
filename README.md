@@ -1775,9 +1775,9 @@ iflygo-client run --tcp-relay off   # 等价 --data-plane udp
 
 | 子模块 | 路径 | 用途 | 跟随方式 |
 |---|---|---|---|
-| Nebula | `third_party/nebula`（`go.mod replace`） | 数据面引擎 | 自动：`update-version.yml` 检测最新 release → 更新子模块 + go.mod + `NEBULA_VERSION` → 开 PR；`scripts/patch_nebula.py` 修复 disabledTun 的测试 data race（幂等） |
+| Nebula | `third_party/nebula`（`go.mod replace`） | 数据面引擎 | 自动：检测最新 release → 更新子模块 + go.mod + `NEBULA_VERSION` → 开 PR；master 未发布 tag 的新提交另行开 draft PR；`scripts/patch_nebula.py` 修复 disabledTun 的测试 data race（幂等） |
 | upgrade_mgr | `third_party/upgrade_mgr` | 控制面/前端/CI 对齐参考 | 自动更新子模块并重新注入前端开 PR；Go 功能按 diff 手动移植（其 `internal/` 不可跨模块导入） |
-| grdp | `third_party/grdp`（`go.mod replace`） | Web RDP 客户端 | 子模块 + `scripts/patch_grdp.py` 构建时应用补丁（移除 CGO `import "C"`、删除 broken VNC `client/rfb.go`，以支持 `CGO_ENABLED=0`） |
+| grdp | `third_party/grdp`（`go.mod replace`） | Web RDP 客户端 | 自动：跟踪最新 release；master 未发布 tag 的新提交开 draft PR；子模块 + `scripts/patch_grdp.py` 构建时应用补丁（移除 CGO `import "C"`、删除 broken VNC `client/rfb.go`，以支持 `CGO_ENABLED=0`） |
 | CrossDesk Web Client | `third_party/crossdesk-web-client` | 内嵌 Web 远控（`web/crossdesk`） | 自动：跟踪 main → 子模块 + `scripts/sync_crossdesk_web.py` 三方合并 → 开 PR；冲突时失败，需人工解决 |
 
 > 完整的上游能力对照（含 CrossDesk Server、Coturn、Pion 等外部服务/核心库）见

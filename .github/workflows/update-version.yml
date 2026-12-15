@@ -1,9 +1,8 @@
 name: 自动更新依赖
 
-# 自动跟随上游：Nebula 更新到最新 release（子模块 + go.mod + NEBULA_VERSION），
-# upgrade_mgr 更新子模块到最新 main 并重新注入前端，grdp 跟踪最新 release，
-# CrossDesk Web Client 更新子模块并三方合并到 web/crossdesk。
-# 均为开 PR 供审查，不直接合并。
+# 自动跟随上游：Nebula / grdp 跟踪最新 release；upgrade_mgr / CrossDesk Web Client
+# 跟踪 main。Nebula/grdp 的 master 上未发布 tag 的新提交也会开 draft PR。
+# 均为开 PR 供审查，不直接合并；上游 Go 侧逻辑变更仍需按 diff 人工移植。
 on:
   workflow_dispatch:
   schedule:
@@ -171,4 +170,59 @@ jobs:
           branch: chore/crossdesk-web-sync
           title: "chore(deps): 同步 CrossDesk Web Client"
           body: "CrossDesk Web Client 上游有更新。\n\n已更新子模块、三方合并 web/crossdesk（保留麦克风/PCM/原生帧等 iFlyGo 补丁）并更新 .upstream-commit。若同步脚本检测到冲突会直接失败，请按提示人工解决后重跑。"
+          delete-branch: true
+
+  submodule_commits:
+    name: 检测 ${{ matrix.name }} 新提交
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: nebula
+            path: third_party/nebula
+            branch: master
+          - name: grdp
+            path: third_party/grdp
+            branch: master
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+
+      - name: 检查上游分支新提交
+        id: check
+        run: |
+          cd "${{ matrix.path }}"
+          git fetch --depth 1 origin "${{ matrix.branch }}"
+          CUR=$(git rev-parse HEAD)
+          LATEST=$(git rev-parse FETCH_HEAD)
+          echo "current=${CUR}" >> "$GITHUB_OUTPUT"
+          echo "latest=${LATEST}" >> "$GITHUB_OUTPUT"
+
+          if git ls-remote --tags origin | awk '{print $1}' | grep -qx "$LATEST"; then
+            echo "上游 HEAD 是已发布 tag，由 release 同步任务处理，跳过"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$CUR" = "$LATEST" ]; then
+            echo "上游无新提交，跳过"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout FETCH_HEAD
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # 未发布 tag 的 master 提交先以 draft PR 呈现，CI 负责编译/测试；
+      # 子模块更新只同步源码，Go 侧接口/行为变更仍需按 diff 人工移植。
+      - name: 创建 Draft PR
+        if: steps.check.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.SYNC_PAT }}
+          draft: true
+          commit-message: "chore(deps): 同步 ${{ matrix.name }} 上游新提交"
+          branch: chore/${{ matrix.name }}-commit
+          title: "chore(deps): 同步 ${{ matrix.name }} 上游新提交"
+          body: "${{ matrix.name }} 的 `${{ matrix.branch }}` 分支有新提交（未发布 tag）。\n\n已更新子模块，CI 将校验编译/测试。该 PR 为 draft：上游 Go 侧接口或行为变更仍需按 diff 人工移植后再合并。"
           delete-branch: true
