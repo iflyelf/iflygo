@@ -38,8 +38,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
-          # GitHub Actions 缓存服务偶发不可用会导致构建步骤失败；Android 构建可接受无缓存。
-          cache-disabled: true
 
       - name: 安装 gomobile
         run: |
@@ -57,7 +55,12 @@ jobs:
             -o mobile/android/app/libs/iflygo.aar ./mobile
 
       - name: 构建 APK
-        run: gradle -p mobile/android assembleDebug --no-daemon
+        run: |
+          gradle -p mobile/android assembleDebug --no-daemon --stacktrace || {
+            echo "首次构建失败，清理后重试..."
+            gradle -p mobile/android clean --no-daemon || true
+            gradle -p mobile/android assembleDebug --no-daemon --stacktrace
+          }
 
       - name: 生成发布用 APK
         run: |
