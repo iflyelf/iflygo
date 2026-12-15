@@ -1,5 +1,5 @@
 // Update this and the asset cache keys with: node scripts/set-version.js <version>
-const WEB_CLIENT_VERSION = "2026.11.18.1";
+const WEB_CLIENT_VERSION = "2026.12.13.1";
 
 const elements = {
   clientVersion: document.getElementById("client-version"),
@@ -22,6 +22,7 @@ const elements = {
   connectedOverlay: document.getElementById("connected-overlay"),
   connectingOverlay: document.getElementById("connecting-overlay"),
   connectingMessageText: document.getElementById("connecting-message-text"),
+  retryVideo: document.getElementById("retry-video"),
   connectionStatusLed: document.getElementById("connection-status-led"),
   connectionStatusIndicator: document.getElementById("connection-status-indicator"),
   connectedStatusLed: document.getElementById("connected-status-led"),
@@ -64,6 +65,8 @@ let websocket = null;
 let heartbeatTimer = null;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
+let loginRejected = false;
+let retryAfterMs = 0;
 let loginIdentity = null;
 let sessionTicket = null;
 
@@ -75,10 +78,41 @@ function reportSession() {
       !["connected", "completed", "failed", "closed"].includes(pc.iceConnectionState)) return;
   const alive = isConnectionSessionActive && pc &&
     (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed");
-  sendSignaling({...sessionTicket, type: "session_report", alive: Boolean(alive)},
+  const route = pc?.crossdeskIceDiagnostics?.state.route;
+  const observation = alive && pc.crossdeskRouteGeneration && (route === "direct" || route === "relay")
+    ? {route_generation: pc.crossdeskRouteGeneration, route} : {};
+  sendSignaling({...sessionTicket, ...observation, type: "session_report", alive: Boolean(alive)},
     {label: "session_report", suppressWarning: true});
 }
+function signalingClock() { return globalThis.performance?.now() ?? Date.now(); }
 let lastPongAt = Date.now();
+let serverHeartbeat = false;
+let joinDeliveryEnabled = false;
+let verificationTimer = null;
+let verificationId = 0;
+
+function verifySignaling() {
+  if (signalingConnectionState === SignalingConnectionState.disconnected && !loginRejected && !reconnectTimer) {
+    retrySignalingNow();
+    return;
+  }
+  if (!serverHeartbeat || !isLoggedIn || verificationTimer !== null) return;
+  const nonce = String(++verificationId);
+  verificationTimer = setTimeout(() => {
+    verificationTimer = null;
+    triggerReconnect("verification_timeout");
+  }, 15000);
+  sendSignaling({ type: "ping", nonce }, {
+    label: "verify", onFailure: () => triggerReconnect("verification_send_failed"),
+  });
+}
+window.addEventListener?.("online", verifySignaling);
+window.addEventListener?.("pageshow", verifySignaling);
+document.addEventListener?.("visibilitychange", () => {
+  pc?.crossdeskQos?.updateFrameWait();
+  if (document.visibilityState === "visible") verifySignaling();
+});
+if (typeof navigator !== "undefined") navigator.connection?.addEventListener?.("change", verifySignaling);
 let connectHintTimer = null;
 let connectionTimeoutTimer = null;
 let iceDisconnectedTimer = null;
@@ -217,11 +251,21 @@ function selectedIcePair(stats) {
     if (report.type === "transport" && report.selectedCandidatePairId)
       pair = stats.get(report.selectedCandidatePairId) || pair;
   });
-  if (!pair) stats.forEach(report => {
-    if (report.type === "candidate-pair" && report.state === "succeeded" &&
-        (report.nominated || report.selected)) pair = report;
+  if (pair) return pair;
+  const nominated = [];
+  stats.forEach(report => {
+    if (report.type !== "candidate-pair" || report.state !== "succeeded") return;
+    if (report.selected) pair = report;
+    if (report.nominated) nominated.push(report);
   });
-  return pair;
+  return pair || (nominated.length === 1 ? nominated[0] : null);
+}
+
+function selectedRoute(local, remote) {
+  if (local?.candidateType === "relay" || remote?.candidateType === "relay") return "relay";
+  const directTypes = ["host", "srflx", "prflx"];
+  return directTypes.includes(local?.candidateType) && directTypes.includes(remote?.candidateType)
+    ? "direct" : "unknown";
 }
 
 class BrowserIceDiagnostics {
@@ -271,12 +315,17 @@ class BrowserIceDiagnostics {
     if (this.state[key] === undefined) this.state[key] = summary.at_ms;
   }
 
-  sample(stats) {
-    const pair = selectedIcePair(stats);
+  sample(stats, pair) {
     const local = pair && stats.get(pair.localCandidateId);
     const remote = pair && stats.get(pair.remoteCandidateId);
-    const route = local?.candidateType === "relay" || remote?.candidateType === "relay"
-      ? "relay" : local && remote ? "direct" : "unknown";
+    const route = selectedRoute(local, remote);
+    if (this.peer === pc && this.peer.crossdeskRouteGeneration && isLoggedIn &&
+        route !== "unknown" && this.reportedRoute !== route &&
+        sendSignaling({type: "session_route", transmission_id: this.session.transmissionId,
+          remote_user_id: this.session.transmissionId, route_generation: this.peer.crossdeskRouteGeneration,
+          route}, {label: "session_route", suppressWarning: true})) {
+      this.reportedRoute = route;
+    }
     this.state.elapsed_ms = Date.now() - this.startedAt;
     this.state.pending_candidates = this.session.pendingCandidates.length;
     this.state.rejected_candidates = this.session.rejectedCandidates;
@@ -306,6 +355,8 @@ class BrowserIceDiagnostics {
 // The desktop/mobile wire format: quality 0/1/2, preference 0/1/2.
 // Match mobile choices, with quality priority and 30 fps as Web defaults.
 const DEFAULT_VIDEO_SETTINGS = Object.freeze({ quality: 2, frame_rate: 30, preference: 1 });
+const STANDARD_FRAME_RATES = Object.freeze([30, 60]);
+const HIGH_REFRESH_FRAME_RATES = Object.freeze([...STANDARD_FRAME_RATES, 120, 144]);
 class BrowserVideoSettings {
   constructor(peer) {
     this.peer = peer;
@@ -315,7 +366,7 @@ class BrowserVideoSettings {
     this.attempted = false;
     this.requestId = 0;
     this.requests = new Map();
-    this.state = { status: "waiting", supported: false,
+    this.state = { status: "waiting", supported: false, frameRates: STANDARD_FRAME_RATES,
       selection: { ...DEFAULT_VIDEO_SETTINGS }, requested: null, applied: null };
   }
 
@@ -325,9 +376,7 @@ class BrowserVideoSettings {
     this.channel = channel;
     window.CrossDeskVideoSettings = this.state;
     this.notify();
-    channel.binaryType = "arraybuffer";
-    channel.addEventListener("message", (event) => void this.receive(event.data, channel));
-    channel.addEventListener("open", () => this.requestDefault());
+    channel.addEventListener("open", () => this.requestInitialSettings());
     channel.addEventListener("close", () => {
       if (this.channel === channel) this.close();
     });
@@ -338,14 +387,14 @@ class BrowserVideoSettings {
       control.dataChannel === channel;
   }
 
-  requestDefault() {
-    if (!this.attempted) this.request(DEFAULT_VIDEO_SETTINGS);
+  requestInitialSettings() {
+    if (!this.attempted) this.request(this.state.selection);
   }
 
   request(values = DEFAULT_VIDEO_SETTINGS) {
     if (!this.current() || !this.state.supported || this.channel.readyState !== "open" || !values ||
         !Number.isInteger(values.quality) || values.quality < 0 || values.quality > 2 ||
-        ![30, 60].includes(values.frame_rate) || !Number.isInteger(values.preference) ||
+        !this.state.frameRates.includes(values.frame_rate) || !Number.isInteger(values.preference) ||
         values.preference < 0 || values.preference > 2) return false;
     this.attempted = true;
     this.requestId = (this.requestId + 1) >>> 0;
@@ -384,44 +433,46 @@ class BrowserVideoSettings {
     this.notify();
   }
 
-  async receive(data, channel) {
-    if (!this.current(channel)) return;
-    try {
-      if (data instanceof ArrayBuffer) data = new TextDecoder().decode(data);
-      else if (typeof data !== "string" && typeof data?.text === "function") data = await data.text();
-      if (!this.current(channel) || typeof data !== "string" || data.length > 65536) return;
-      const message = JSON.parse(data);
-      if (message?.type === 3) {
-        this.state.supported = message.host_info?.supports_video_settings === true;
-        if (!this.state.supported) {
-          this.clearTimer();
-          this.requests.clear();
-          this.attempted = false;
-          this.rollback("unsupported");
-        } else {
-          this.requestDefault();
-          this.notify();
-        }
-      } else if (message?.type === 12 && this.state.supported) {
-        const settings = message.video_settings;
-        const requested = this.requests.get(settings?.request_id);
-        if (!requested || typeof settings.accepted !== "boolean" ||
-            !Object.entries(requested).every(([key, value]) => settings[key] === value)) return;
-        this.requests.delete(settings.request_id);
-        // Signed subtraction matches the native UInt32 sequence wrap rules.
-        if (settings.accepted && (!this.state.applied ||
-            ((settings.request_id - this.state.applied.request_id) | 0) >= 0)) {
-          this.state.applied = { ...settings };
-        }
-        if (settings.request_id === this.requestId) {
-          this.clearTimer();
-          this.rollback(settings.accepted ? "applied" : "rejected");
-        } else if (this.state.status !== "pending") {
-          this.rollback(this.state.status);
-        }
+  receive(message) {
+    if (message?.type === 3) {
+      this.state.supported = message.host_info?.supports_video_settings === true;
+      const frameRates = this.state.supported && message.host_info?.supports_high_frame_rate === true
+        ? HIGH_REFRESH_FRAME_RATES : STANDARD_FRAME_RATES;
+      if (this.state.frameRates !== frameRates && frameRates === STANDARD_FRAME_RATES) {
+        this.clearTimer();
+        this.requests.clear();
+        this.attempted = false;
+        this.state.requested = null;
+        if (this.state.applied?.frame_rate > 60) this.state.applied = null;
+        this.state.selection = { ...this.state.selection, frame_rate: Math.min(this.state.selection.frame_rate, 60) };
       }
-    } catch (err) {
-      // Unrelated or malformed control data cannot change negotiated settings.
+      this.state.frameRates = frameRates;
+      if (!this.state.supported) {
+        this.clearTimer();
+        this.requests.clear();
+        this.attempted = false;
+        this.rollback("unsupported");
+      } else {
+        this.requestInitialSettings();
+        this.notify();
+      }
+    } else if (message?.type === 12 && this.state.supported) {
+      const settings = message.video_settings;
+      const requested = this.requests.get(settings?.request_id);
+      if (!requested || typeof settings.accepted !== "boolean" ||
+          !Object.entries(requested).every(([key, value]) => settings[key] === value)) return;
+      this.requests.delete(settings.request_id);
+      // Signed subtraction matches the native UInt32 sequence wrap rules.
+      if (settings.accepted && (!this.state.applied ||
+          ((settings.request_id - this.state.applied.request_id) | 0) >= 0)) {
+        this.state.applied = { ...settings };
+      }
+      if (settings.request_id === this.requestId) {
+        this.clearTimer();
+        this.rollback(settings.accepted ? "applied" : "rejected");
+      } else if (this.state.status !== "pending") {
+        this.rollback(this.state.status);
+      }
     }
   }
 
@@ -446,6 +497,60 @@ class BrowserQosSession {
     this.previous = new Map();
     this.sequence = 0;
     this.sender = null;
+    this.frameDeadline = null;
+    this.frameTimedOut = false;
+    this.setAwaitingStream("Display1", 0);
+  }
+
+  setAwaitingStream(stream, displayIndex = null) {
+    if (this.awaitingStream === stream && this.awaitingDisplay === displayIndex) return;
+    // Learning the first track's actual ID must not extend the ICE deadline.
+    if (this.awaitingDisplay !== displayIndex) {
+      this.clearFrameDeadline();
+      this.frameTimedOut = false;
+    }
+    this.awaitingDisplay = displayIndex;
+    this.awaitingStream = stream;
+    this.refreshDelay = 1000;
+    this.nextRefresh = null;
+    this.updateFrameWait();
+  }
+
+  clearFrameDeadline() {
+    clearTimeout(this.frameDeadline);
+    this.frameDeadline = null;
+  }
+
+  updateFrameWait() {
+    if (this.closed || this.peer !== pc) return;
+    const connected = ["connected", "completed"].includes(this.peer.iceConnectionState);
+    if (!connected || !this.awaitingStream || document.hidden) {
+      this.clearFrameDeadline();
+    } else if (this.frameDeadline === null && !this.frameTimedOut) {
+      this.frameDeadline = setTimeout(() => {
+        this.frameDeadline = null;
+        this.frameTimedOut = true;
+        this.updateFrameWait();
+      }, FIRST_FRAME_TIMEOUT_MS);
+    }
+    if (elements.retryVideo) elements.retryVideo.hidden = !(connected && this.awaitingStream && this.frameTimedOut);
+    if (!connected) return;
+    if (elements.connectingOverlay) elements.connectingOverlay.style.display = this.awaitingStream ? "flex" : "none";
+    if (this.awaitingStream && elements.connectingMessageText) {
+      elements.connectingMessageText.textContent = this.frameTimedOut ? "仍未收到远端画面，可以重新连接" : "等待远端画面...";
+    }
+  }
+
+  firstFrameRefresh() {
+    if (!this.awaitingStream || document.hidden || this.channel?.readyState !== "open" ||
+        this.channel.bufferedAmount > 4096 ||
+        !["connected", "completed"].includes(this.peer.iceConnectionState)) return null;
+    const now = signalingClock();
+    if (this.nextRefresh === null) this.nextRefresh = now + this.refreshDelay;
+    if (now < this.nextRefresh) return null;
+    this.refreshDelay = Math.min(8000, this.refreshDelay * 2);
+    this.nextRefresh = now + this.refreshDelay;
+    return this.awaitingStream;
   }
 
   start() {
@@ -483,16 +588,15 @@ class BrowserQosSession {
     try {
       const stats = await this.peer.getStats();
       if (this.closed || this.peer !== pc) return;
-      this.peer.crossdeskIceDiagnostics?.sample(stats);
+      const pair = selectedIcePair(stats);
+      this.peer.crossdeskIceDiagnostics?.sample(stats, pair);
       const next = new Map();
       let packets = 0, lost = 0, jitterMs = 0, decodeMs = 0, fps = 0;
-      let frozen = false, sampled = false, rttMs = 0, pair = null;
+      let frozen = false, sampled = false, rttMs = 0;
       let receivedBps = 0;
       let width = 0, height = 0;
       const displayedTrack = elements.video?.srcObject?.getVideoTracks?.()[0]?.id;
       stats.forEach((report) => {
-        if (report.type === "transport" && report.selectedCandidatePairId)
-          pair = stats.get(report.selectedCandidatePairId) || pair;
         if (report.type !== "inbound-rtp" ||
             (report.kind || report.mediaType) !== "video") return;
         const previous = this.previous.get(report.id);
@@ -534,30 +638,28 @@ class BrowserQosSession {
         fps = Math.max(fps, frames / elapsed);
       });
       this.previous = next;
-      if (!pair) stats.forEach((report) => {
-        if (report.type === "candidate-pair" && report.state === "succeeded" &&
-            (report.nominated || report.selected)) pair = report;
-      });
       if (Number.isFinite(pair?.currentRoundTripTime)) rttMs = Math.round(pair.currentRoundTripTime * 1000);
       const channel = this.channel;
-      if (!sampled) return;
+      const refreshStream = this.firstFrameRefresh();
+      if (!sampled && !refreshStream) return;
       const remote = pair ? stats.get(pair.remoteCandidateId) : null;
       const local = pair ? stats.get(pair.localCandidateId) : null;
-      const relay = remote?.candidateType === "relay" || local?.candidateType === "relay";
-      const route = relay ? "relay" : local && remote ? "direct" : "unknown";
+      const route = selectedRoute(local, remote);
       // ICE's candidate protocol can be UDP even when TURN uses TCP/TLS.
       // Only the local relay candidate exposes that browser-to-TURN transport.
       const relayProtocol = local?.candidateType === "relay" ? local.relayProtocol : undefined;
       const report = { type: "web_qos", version: 1, sequence: ++this.sequence,
         packets, lost, rtt_ms: rttMs, jitter_ms: jitterMs,
         received_bps: Math.round(receivedBps),
-        decode_ms: decodeMs, fps, frozen, width, height,
+        // Older hosts interpret frozen as a request to refresh every display.
+        decode_ms: decodeMs, fps, frozen: this.awaitingStream ? Boolean(refreshStream) : frozen, width, height,
+        ...(refreshStream ? { refresh_stream: refreshStream } : {}),
         route, relay_protocol: relayProtocol || "unknown" };
       // Local network diagnostics also work with hosts without the QoS extension.
       if (channel?.readyState === "open" && channel.bufferedAmount <= 4096) {
         try { channel.send(JSON.stringify(report)); } catch (err) {}
       }
-      const diagnostics = { ...report,
+      const diagnostics = { ...report, frozen,
         protocol: relayProtocol || local?.protocol,
         local_candidate_type: local?.candidateType, remote_candidate_type: remote?.candidateType,
         sender: this.sender, video_settings: this.peer.crossdeskVideoSettings?.state };
@@ -582,6 +684,8 @@ class BrowserQosSession {
 
   close() {
     this.closed = true;
+    this.clearFrameDeadline();
+    if (elements.retryVideo) elements.retryVideo.hidden = true;
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
     this.channel = null;
@@ -611,6 +715,7 @@ const RECONNECT_MAX_DELAY_MS = Math.max(
 const RECONNECT_MAX_ATTEMPTS = Number.isFinite(Number(CONFIG.reconnectMaxAttempts))
   ? Math.max(1, Number(CONFIG.reconnectMaxAttempts))
   : 8;
+const FIRST_FRAME_TIMEOUT_MS = 20000;
 const CONNECTION_TIMEOUT_MS = Math.max(
   1000,
   Number(CONFIG.connectionTimeoutMs) || 20000
@@ -951,6 +1056,7 @@ function setSignalingConnectionState(nextState) {
 function connectSignaling(isReconnect = false) {
   stopHeartbeat();
   isLoggedIn = false;
+  joinDeliveryEnabled = false;
   clientId = "000000";
   dynamicTurnCredentials = null;
   if (connectHintTimer) {
@@ -996,6 +1102,10 @@ function connectSignaling(isReconnect = false) {
     if (!message) return;
 
     if (message.type === "pong") {
+      if (verificationTimer !== null && message.nonce === String(verificationId)) {
+        clearTimeout(verificationTimer);
+        verificationTimer = null;
+      }
       lastPongAt = Date.now();
       return;
     }
@@ -1005,7 +1115,6 @@ function connectSignaling(isReconnect = false) {
 
   socket.addEventListener("open", () => {
     if (socket !== websocket) return;
-    reconnectAttempt = 0;
     setSignalingConnectionState(SignalingConnectionState.connected);
     sendLogin();
     startHeartbeat();
@@ -1032,7 +1141,7 @@ function getNextReconnectDelayMs(nextAttempt) {
 }
 
 function scheduleReconnect(reason = "unknown") {
-  if (reconnectTimer) return;
+  if (reconnectTimer || loginRejected) return;
 
   stopHeartbeat();
 
@@ -1042,7 +1151,9 @@ function scheduleReconnect(reason = "unknown") {
   }
 
   const nextAttempt = reconnectAttempt + 1;
-  const delayMs = getNextReconnectDelayMs(nextAttempt);
+  const baseDelay = Math.max(retryAfterMs, getNextReconnectDelayMs(nextAttempt));
+  retryAfterMs = 0;
+  const delayMs = Math.round(baseDelay * (1 + Math.random() * 0.25));
   setSignalingConnectionState(SignalingConnectionState.reconnecting);
 
   reconnectTimer = setTimeout(() => {
@@ -1064,6 +1175,7 @@ function triggerReconnect(reason) {
 }
 
 function retrySignalingNow() {
+  loginRejected = false;
   reconnectAttempt = 0;
   connectSignaling(true);
 }
@@ -1132,6 +1244,21 @@ function handleSignalingMessage(message) {
     case "session_resumed":
       break;
     case "login":
+      if (message.status === "fail") {
+        const transient = ["CREDENTIAL_SERVICE_BUSY", "CREDENTIAL_RATE_LIMITED", "AUTHENTICATION_THROTTLED"].includes(message.error_code);
+        if (transient) {
+          retryAfterMs = Math.min(900, Math.max(1, Number(message.retry_after) || 1)) * 1000;
+          triggerReconnect("login_busy");
+          setConnectionFeedback("服务器繁忙，将自动重试", "info");
+        } else {
+          loginRejected = true;
+          stopHeartbeat();
+          websocket?.close();
+          setSignalingConnectionState(SignalingConnectionState.disconnected);
+          setConnectionFeedback("信令登录被拒绝，请检查设备凭据后重试", "error");
+        }
+        break;
+      }
       if (typeof message.user_id === "string" && message.user_id.trim().length > 0) {
         const nextClientId = message.user_id.trim().split("@")[0];
         if (!nextClientId) {
@@ -1141,6 +1268,13 @@ function handleSignalingMessage(message) {
         clientId = nextClientId;
         if (message.user_id.includes("@")) loginIdentity = message.user_id.trim();
         isLoggedIn = true;
+        reconnectAttempt = 0;
+        joinDeliveryEnabled = message.join_delivery_version === 1;
+        if (message.heartbeat_seconds === 20) {
+          stopHeartbeat();
+          serverHeartbeat = true; // Browser answers WS control Ping, including with a throttled JS timer.
+        }
+        if (!sessionTicket && pc?.crossdeskIceDiagnostics) pc.crossdeskIceDiagnostics.reportedRoute = null;
         reportSession();
         if (connectHintTimer) {
           clearTimeout(connectHintTimer);
@@ -1152,11 +1286,22 @@ function handleSignalingMessage(message) {
         console.warn("Invalid login message: missing user_id");
       }
       break;
+    case "join_delivery":
+      if (!isCurrentSessionMessage(message) || message.request_id !== String(connectionSession.id)) break;
+      if (elements.connectingMessageText)
+        elements.connectingMessageText.textContent = message.status === "checking"
+          ? "正在确认对端连接…" : "对端已收到请求，正在建立远控…";
+      break;
     case "user_join_transmission":
+      if (message.request_id !== undefined && message.request_id !== String(connectionSession?.id)) break;
       // Handle join transmission response
       if (message.status === "failed") {
         let errorMessage = "连接失败，请稍后重试";
-        if (message.reason === "No such transmission id") {
+        if (message.error_code === "REMOTE_UNRESPONSIVE") {
+          errorMessage = "对端未响应，请确认设备在线后重试";
+        } else if (message.error_code === "CREDENTIAL_SERVICE_BUSY" || message.error_code === "AUTHENTICATION_THROTTLED") {
+          errorMessage = "服务繁忙，请稍后重试";
+        } else if (message.reason === "No such transmission id") {
           errorMessage = "没有该设备";
         } else if (message.reason === "Incorrect password") {
           errorMessage = "密码错误";
@@ -1181,7 +1326,7 @@ function handleSignalingMessage(message) {
         connectionSession.iceConfig = config;
       }
       try {
-        handleOffer({ type: "offer", sdp: message.sdp });
+        handleOffer({ type: "offer", sdp: message.sdp }, message.route_generation);
       } catch (err) {
         console.error("Failed to create peer connection", err.name);
         failConnection("连接失败，请检查连接配置后重试");
@@ -1224,6 +1369,9 @@ function startHeartbeat() {
 }
 
 function stopHeartbeat() {
+  serverHeartbeat = false;
+  clearTimeout(verificationTimer);
+  verificationTimer = null;
   if (!heartbeatTimer) return;
   clearInterval(heartbeatTimer);
   heartbeatTimer = null;
@@ -1231,7 +1379,7 @@ function stopHeartbeat() {
 
 function sendLogin() {
   sendSignaling(
-    { type: "login", user_id: loginIdentity || CONFIG.clientTag, session_resume_version: 1 },
+    { type: "login", user_id: loginIdentity || CONFIG.clientTag, session_resume_version: 1, heartbeat_version: 1, heartbeat_profile: "web", join_delivery_version: 1 },
     {
       label: "login",
       onFailure: () => {
@@ -1243,7 +1391,7 @@ function sendLogin() {
 
 connectSignaling(false);
 
-function handleOffer(offer) {
+function handleOffer(offer, routeGeneration) {
   const remoteUfrags = iceUfrags(offer.sdp);
   if (pc) {
     for (const ufrag of pc.crossdeskRemoteUfrags) {
@@ -1264,6 +1412,8 @@ function handleOffer(offer) {
   }
   const peer = createPeerConnection();
   pc = peer;
+  peer.crossdeskRouteGeneration = typeof routeGeneration === "string" && /^[0-9a-f]{32}$/.test(routeGeneration)
+    ? routeGeneration : null;
   peer.crossdeskRemoteUfrags = remoteUfrags;
   peer.crossdeskQos.start();
   peer.setRemoteDescription(offer)
@@ -1312,6 +1462,7 @@ function createPeerConnection() {
     void qos.sample();
     // Update status LED: connected when ICE state is "connected"
     const isConnected = state === "connected" || state === "completed";
+    qos.updateFrameWait();
     updateStatusLed(elements.connectionStatusLed, isConnected, true);
     updateStatusLed(elements.connectedStatusLed, isConnected, false);
     
@@ -1332,14 +1483,6 @@ function createPeerConnection() {
         clearConnectionTimeout();
         clearIceDisconnectedTimeout();
         reportSession();
-      }
-      // Hide overlay when connected or checking
-      if (elements.connectingOverlay) {
-        // Only hide if we're not in the initial connecting phase
-        // (initial connecting is handled by hideConnectingOverlayOnFirstFrame)
-        if (state === "connected" || state === "completed") {
-          elements.connectingOverlay.style.display = "none";
-        }
       }
     }
   });
@@ -1375,7 +1518,7 @@ function createPeerConnection() {
     );
   };
 
-  peer.ontrack = ({ track, streams, receiver }) => {
+  peer.ontrack = ({ track, receiver }) => {
     if (peer !== pc) return;
     if (track.kind === "video" && receiver && "jitterBufferTarget" in receiver) {
       try { receiver.jitterBufferTarget = 20; } catch (err) {}
@@ -1413,8 +1556,7 @@ function createPeerConnection() {
     
     if (!elements.video.srcObject) {
       // First track: create new stream
-      const stream = streams && streams[0] ? streams[0] : new MediaStream([track]);
-      elements.video.srcObject = stream;
+      elements.video.srcObject = new MediaStream([track]);
       elements.video.muted = true;
       elements.video.setAttribute("playsinline", "true");
       elements.video.setAttribute("webkit-playsinline", "true");
@@ -1423,10 +1565,7 @@ function createPeerConnection() {
       elements.video.autoplay = true;
       
       // Wait for first frame to be decoded before hiding connecting overlay
-      hideConnectingOverlayOnFirstFrame();
-    } else {
-      // Additional track: add to existing stream
-      elements.video.srcObject.addTrack(track);
+      waitForDisplayFrame(peer, track, currentIndex);
     }
 
     if (!elements.displaySelect) return;
@@ -1527,6 +1666,18 @@ function bindDataChannel(channel, peer) {
     peer.crossdeskVideoSettings.close();
     peer.crossdeskVideoSettings = new BrowserVideoSettings(peer);
   }
+  channel.binaryType = "arraybuffer";
+  channel.addEventListener("message", async ({ data }) => {
+    if (peer !== pc || channel !== control.dataChannel) return;
+    try {
+      if (data instanceof ArrayBuffer) data = new TextDecoder().decode(data);
+      else if (typeof data?.text === "function") data = await data.text();
+      if (peer !== pc || channel !== control.dataChannel || typeof data !== "string" || data.length > 65536) return;
+      const message = JSON.parse(data);
+      if (message?.type === 8) control.receiveCursorState(message.cursor_state);
+      else peer.crossdeskVideoSettings.receive(message);
+    } catch (_) { /* Ignore unrelated or malformed control messages. */ }
+  });
   peer.crossdeskVideoSettings.bind(channel);
   peer.crossdeskFiles?.browser?.bind(channel);
   let advertised = false;
@@ -1615,6 +1766,7 @@ function getTransmissionPwd() {
 function sendJoinRequest() {
   const payload = {
     type: "join_transmission",
+    ...(joinDeliveryEnabled ? { request_id: String(connectionSession.id) } : {}),
     user_id: clientId,
     transmission_id: `${getTransmissionId()}@${getTransmissionPwd()}`,
   };
@@ -1664,7 +1816,7 @@ function connect() {
   clearConnectionFieldErrors();
   setConnectionFeedback();
   connectionSession = {
-    id: ++connectionAttempt, transmissionId: getTransmissionId(), userId: clientId,
+    id: ++connectionAttempt, submittedAt: signalingClock(), transmissionId: getTransmissionId(), userId: clientId,
     signalingUrl: CONFIG.signalingUrl,
     generation: 0, pendingCandidates: [], retiredUfrags: new Set(), rejectedCandidates: 0,
   };
@@ -1679,7 +1831,7 @@ function connect() {
   }
   if (elements.connectedOverlay) {
     elements.connectedOverlay.style.display = "block";
-    window.CrossDeskSessionControls?.start();
+    window.CrossDeskSessionControls?.start(connectionSession.signalingUrl, connectionSession.transmissionId);
   }
   // Show connecting overlay
   if (elements.connectingOverlay) {
@@ -1689,6 +1841,7 @@ function connect() {
   if (elements.connectingMessageText) {
     elements.connectingMessageText.textContent = "连接中...";
   }
+  verifySignaling();
   if (!sendJoinRequest()) {
     triggerReconnect("join_send_failed");
     failConnection("服务器连接中断，请稍后重试");
@@ -1741,43 +1894,38 @@ function disconnect() {
   updateConnectAvailability();
 }
 
-function hideConnectingOverlayOnFirstFrame() {
-  if (!elements.video || !elements.connectingOverlay) return;
-  
-  // Use requestVideoFrameCallback if available (most accurate)
-  if (elements.video.requestVideoFrameCallback) {
-    let frameCallbackId = null;
-    const callback = () => {
-      if (elements.connectingOverlay) {
-        elements.connectingOverlay.style.display = "none";
-      }
-      window.CrossDeskSessionControls?.setVideoReady();
-      if (frameCallbackId !== null) {
-        elements.video.cancelVideoFrameCallback(frameCallbackId);
-      }
-    };
-    frameCallbackId = elements.video.requestVideoFrameCallback(callback);
-    return;
-  }
-  
-  // Fallback: use loadeddata event (first frame decoded)
-  const onFirstFrame = () => {
-    window.CrossDeskSessionControls?.setVideoReady();
-    if (elements.connectingOverlay) {
-      elements.connectingOverlay.style.display = "none";
-    }
-    elements.video.removeEventListener("loadeddata", onFirstFrame);
-    elements.video.removeEventListener("canplay", onFirstFrame);
+function waitForDisplayFrame(peer, track, index) {
+  const video = elements.video;
+  if (!peer || peer !== pc || !video) return;
+  peer.cancelFrameWait?.();
+  const session = connectionSession;
+  const stream = track.id || `Display${index + 1}`;
+  peer.crossdeskQos.setAwaitingStream(stream, index);
+  let callbackId = null;
+  const cancel = () => {
+    if (callbackId !== null) video.cancelVideoFrameCallback?.(callbackId);
+    video.removeEventListener("loadeddata", ready);
+    video.removeEventListener("canplay", ready);
+    peer.cancelFrameWait = null;
   };
-  
-  // Try loadeddata first (more accurate - first frame decoded)
-  if (elements.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-    // Already has data, hide immediately
-    onFirstFrame();
-  } else {
-    elements.video.addEventListener("loadeddata", onFirstFrame, { once: true });
-    // Fallback to canplay if loadeddata doesn't fire
-    elements.video.addEventListener("canplay", onFirstFrame, { once: true });
+  const ready = () => {
+    if (peer !== pc || peer.cancelFrameWait !== cancel || !session ||
+        session !== connectionSession || !isConnectionSessionActive) return;
+    cancel();
+    peer.crossdeskQos.setAwaitingStream(null);
+    window.CrossDeskSessionControls?.setVideoReady();
+    if (session.firstFrame) return;
+    session.firstFrame = true;
+    if (joinDeliveryEnabled) sendSignaling({ type: "join_first_frame",
+      transmission_id: session.transmissionId, request_id: String(session.id),
+      elapsed_ms: Math.max(0, Math.round(signalingClock() - session.submittedAt)) },
+      { label: "join_first_frame", suppressWarning: true });
+  };
+  peer.cancelFrameWait = cancel;
+  if (video.requestVideoFrameCallback) callbackId = video.requestVideoFrameCallback(ready);
+  else {
+    video.addEventListener("loadeddata", ready);
+    video.addEventListener("canplay", ready);
   }
 }
 
@@ -1788,6 +1936,7 @@ function teardownPeerConnection() {
   updateMicToggleState();
   if (!pc) return;
 
+  pc.cancelFrameWait?.();
   pc.crossdeskIceDiagnostics?.event("closed");
   setAudioToggleVisible(false);
   pc.crossdeskQos?.close();
@@ -1903,6 +2052,7 @@ function setDisplayId() {
     elements.video.setAttribute("x5-video-player-type", "h5");
     elements.video.setAttribute("x5-video-player-fullscreen", "true");
     elements.video.autoplay = true;
+    waitForDisplayFrame(pc, selectedTrack, parsed);
   }
   
   control.sendDisplayId(parsed);
@@ -1951,6 +2101,12 @@ if (elements.disconnectBtn) {
   elements.disconnectBtn.addEventListener("click", disconnect);
 }
 
+elements.retryVideo?.addEventListener("click", () => {
+  if (!pc?.crossdeskQos?.frameTimedOut || !isConnectionSessionActive) return;
+  disconnect();
+  connect();
+});
+
 if (elements.disconnectConnected) {
   elements.disconnectConnected.addEventListener("click", () =>
     window.CrossDeskSessionControls?.showPage("disconnect"));
@@ -1982,7 +2138,7 @@ window.CrossDeskSession = {
   defaultVideoSettings: DEFAULT_VIDEO_SETTINGS,
   requestVideoSettings(values) { return pc?.crossdeskVideoSettings?.request(values) || false; },
   requestDisplayResolution(resolutions, displayId, displayKey, mode) {
-    if (resolutions !== pc?.crossdeskDisplayResolutions ||
+    if (control.viewOnly || resolutions !== pc?.crossdeskDisplayResolutions ||
         elements.displaySelect?.value !== String(displayId)) return false;
     return resolutions?.request(displayId, displayKey, mode) || false;
   },

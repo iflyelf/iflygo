@@ -175,6 +175,8 @@ CrossDesk 不是单一服务，而是完整的跨平台远控产品：
 ### 已完成（Phase 2 初始）
 
 - 内置 CrossDesk Web 客户端静态资源：`/crossdesk/web/`；
+  上游为 `third_party/crossdesk-web-client` 子模块，`scripts/sync_crossdesk_web.py`
+  三方合并并保留 PCM/麦克风/原生帧补丁；
 - 动态注入 `window.CROSSDESK_CONFIG`：
   - `signalingUrl` 指向 iFlyGo 原生 WSS；
   - STUN 使用配置的 TURN 主机/端口；

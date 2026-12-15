@@ -14,6 +14,20 @@
   const pageTitles = { main: "远程控制", video: "画面设置", network: "网络状态",
     display: "显示器", files: "文件传输", clipboard: "剪贴板", disconnect: "断开连接" };
 
+  function readMousePreference(name, fallback) {
+    try {
+      const value = window.localStorage.getItem("crossdesk." + name);
+      if (value === "true" || value === "false") return value === "true";
+    } catch (_) { /* Storage may be disabled. */ }
+    return fallback;
+  }
+
+  function saveMousePreference(name, value) {
+    try {
+      window.localStorage.setItem("crossdesk." + name, String(value));
+    } catch (_) { /* Keep the preference in memory for this page. */ }
+  }
+
   class SessionControls {
     constructor() {
       this.active = false;
@@ -22,8 +36,8 @@
       this.page = "main";
       this.orbPosition = null;
       this.keyboardPosition = null;
-      this.mousePosition = null;
-      this.mouseVisible = false;
+      this.mouseVisible = readMousePreference("virtualMouseVisible", true);
+      control.virtualMouse.fixedPointer = readMousePreference("fixedMousePointer", false);
       this.drag = null;
       this.suppressClick = false;
       this.fileRows = new Map();
@@ -79,32 +93,27 @@
           y: b.bottom - keyboard.offsetHeight };
         this.keyboardPosition = this.place(keyboard, kp.x, kp.y, b);
       }
-      if (mouse.style.display !== "none") {
-        const preferred = this.mousePosition || { x: b.right - mouse.offsetWidth - 8,
-          y: b.bottom - mouse.offsetHeight - 16 };
-        const x = clamp(preferred.x, b.left, b.right - mouse.offsetWidth);
-        let y = clamp(preferred.y, b.top, b.bottom - mouse.offsetHeight);
-        if (keyboard.style.display !== "none") {
-          const kb = keyboard.getBoundingClientRect();
-          if (x < kb.right && x + mouse.offsetWidth > kb.left &&
-              y < kb.bottom && y + mouse.offsetHeight > kb.top) {
-            const above = kb.top - mouse.offsetHeight - 6;
-            y = above >= b.top ? above : kb.bottom + 6;
-          }
-        }
-        this.place(mouse, x, y, b);
+      const videoLandscape = control.elements.videoContainer.clientWidth > control.elements.videoContainer.clientHeight;
+      if (videoLandscape && this.wasLandscape === false && control.virtualMouse.fixedPointer && control.state.currentScale === 1) {
+        control.resetZoom();
       }
+      this.wasLandscape = videoLandscape;
       control.constrainViewport();
+      control.ensureVideoRect();
+      control.virtualMouse.layout(mouse.style.display === "none" ? null : b);
     }
 
-    start() {
+    start(server, remoteId) {
+      const url = new URL(server);
+      this.wheelPreference = "invertWheel:" + JSON.stringify([url.origin, url.pathname, remoteId]);
+      control.invertWheel = readMousePreference(this.wheelPreference, false);
+      control.setViewOnly(false);
       this.active = true;
       this.videoReady = false;
-      this.mouseVisible = true;
-      this.mousePosition = null;
       this.orbPosition = null;
       this.keyboardPosition = null;
-      control.setMouseMode("relative");
+      this.wasLandscape = undefined;
+      control.virtualMouse.manualPosition = null;
       control.hideVirtualKeyboard();
       this.close();
     }
@@ -116,7 +125,6 @@
       this.close();
       this.active = false;
       this.videoReady = false;
-      this.mouseVisible = false;
       this.setConnected(false);
       control.hideVirtualKeyboard();
       control.cancelLocalInput();
@@ -141,7 +149,7 @@
     }
 
     showPage(page) {
-      if (!pageTitles[page]) return;
+      if (!pageTitles[page] || (control.viewOnly && ["files", "clipboard"].includes(page))) return;
       // Match the desktop capability fallback: absent/false means the original
       // file picker and file channels, without opening directory RPC access.
       if (page === "files" && window.CrossDeskFiles?.browser?.supported === true) {
@@ -188,11 +196,23 @@
     }
 
     updateMouse() {
-      const visible = this.active && this.connected && this.videoReady && this.mouseVisible;
+      const visible = !control.viewOnly && this.active && this.connected && this.videoReady && this.mouseVisible;
+      byId("session-view-only").setAttribute("aria-pressed", String(control.viewOnly));
+      for (const id of ["session-keyboard", "session-mouse", "session-fixed-pointer", "session-invert-wheel", "session-files", "session-clipboard"])
+        byId(id).hidden = control.viewOnly;
       if (!visible && this.drag?.target === mouse) this.endDrag(null, true);
+      grip.hidden = control.virtualMouse.fixedPointer;
+      mouse.classList.toggle("fixed-pointer", control.virtualMouse.fixedPointer);
+      byId("session-mouse-mode").hidden = control.viewOnly || (visible && control.virtualMouse.fixedPointer);
+      if (visible && control.virtualMouse.fixedPointer && document.pointerLockElement === control.elements.video) {
+        document.exitPointerLock?.();
+      }
       mouse.style.display = visible ? "flex" : "none";
+      if (!this.active) control.virtualMouse.layout(null);
       byId("session-mouse-label").textContent = this.mouseVisible ? "收起鼠标" : "虚拟鼠标";
       byId("session-mouse").setAttribute("aria-pressed", String(this.mouseVisible));
+      byId("session-fixed-pointer").setAttribute("aria-pressed", String(control.virtualMouse.fixedPointer));
+      byId("session-invert-wheel").setAttribute("aria-pressed", String(control.invertWheel));
       byId("session-mouse-mode-label").textContent = control.state.mobileControlMode === "relative" ? "相对鼠标" : "绝对鼠标";
       this.layout();
     }
@@ -233,9 +253,12 @@
 
     renderSettings(state) {
       const selection = state?.selection || session.defaultVideoSettings;
+      const frameRates = state?.frameRates || [30, 60];
       panel.querySelectorAll("[data-setting]").forEach(button => {
-        button.disabled = !state?.supported;
-        button.setAttribute("aria-pressed", String(selection[button.dataset.setting] === Number(button.dataset.value)));
+        const value = Number(button.dataset.value);
+        button.hidden = button.dataset.setting === "frame_rate" && !frameRates.includes(value);
+        button.disabled = button.hidden || !state?.supported;
+        button.setAttribute("aria-pressed", String(selection[button.dataset.setting] === value));
       });
       const failed = ["failed", "rejected", "timeout"].includes(state?.status);
       byId("video-settings-feedback").textContent = !state?.supported
@@ -275,7 +298,7 @@
         }
       }
       if (display) select.value = `${display.width}x${display.height}`;
-      select.disabled = !this.connected || !resolutions?.ready || !display?.modes.length || resolutions.pending;
+      select.disabled = control.viewOnly || !this.connected || !resolutions?.ready || !display?.modes.length || resolutions.pending;
       select.setAttribute("aria-busy", String(!!resolutions?.pending));
       const status = resolutions?.state.status;
       byId("display-resolution-feedback").textContent = !resolutions?.ready ? "连接建立后可调整。"
@@ -380,6 +403,7 @@
     }
 
     beginDrag(event, target) {
+      if (target === mouse && control.virtualMouse.fixedPointer) return;
       if (event.target.closest("#keyboard-close") || (event.button !== undefined && event.button !== 0) || this.drag) return;
       const touch = event.touches?.[0];
       if (event.touches && event.touches.length !== 1) return;
@@ -401,10 +425,15 @@
       if (!drag.moved && Math.hypot(dx, dy) < 4) return;
       event.preventDefault();
       drag.moved = true;
+      if (drag.target === mouse) {
+        control.virtualMouse.moveGripBy(dx, dy);
+        drag.x = point.clientX;
+        drag.y = point.clientY;
+        return;
+      }
       if (drag.target === orb) this.close();
       const position = this.place(drag.target, drag.left + dx, drag.top + dy);
       if (drag.target === orb) this.orbPosition = position;
-      else if (drag.target === mouse) this.mousePosition = position;
       else this.keyboardPosition = position;
       this.layout();
     }
@@ -442,9 +471,7 @@
         const step = steps[event.key];
         if (!step) return;
         event.preventDefault();
-        const rect = mouse.getBoundingClientRect();
-        this.mousePosition = this.place(mouse, rect.left + step[0], rect.top + step[1]);
-        this.layout();
+        control.virtualMouse.moveGripBy(...step);
       });
       document.addEventListener("mousemove", event => this.moveDrag(event));
       document.addEventListener("touchmove", event => this.moveDrag(event), { passive: false });
@@ -510,11 +537,32 @@
         if (context) session.requestDisplayResolution(context.owner, context.displayId, context.displayKey, { width, height });
         this.renderResolutions(window.CrossDeskDisplayResolutions);
       });
+      byId("session-view-only").addEventListener("click", () => {
+        this.filePickerSession = null;
+        control.setViewOnly(!control.viewOnly);
+        if (control.viewOnly && control.state.isMobile) this.close();
+        else this.updateMouse();
+        this.renderResolutions(window.CrossDeskDisplayResolutions);
+      });
       byId("session-keyboard").addEventListener("click", () => {
         this.close(); control.toggleVirtualKeyboard();
       });
       byId("session-mouse").addEventListener("click", () => {
-        control.cancelLocalInput(); this.mouseVisible = !this.mouseVisible; this.close();
+        control.cancelLocalInput();
+        this.mouseVisible = !this.mouseVisible;
+        saveMousePreference("virtualMouseVisible", this.mouseVisible);
+        this.close();
+      });
+      byId("session-fixed-pointer").addEventListener("click", () => {
+        control.cancelLocalInput();
+        control.virtualMouse.fixedPointer = !control.virtualMouse.fixedPointer;
+        saveMousePreference("fixedMousePointer", control.virtualMouse.fixedPointer);
+        this.updateMouse();
+      });
+      byId("session-invert-wheel").addEventListener("click", () => {
+        control.invertWheel = !control.invertWheel;
+        saveMousePreference(this.wheelPreference, control.invertWheel);
+        this.updateMouse();
       });
       byId("session-mouse-mode").addEventListener("click", () => {
         const mode = control.state.mobileControlMode === "relative" ? "absolute" : "relative";

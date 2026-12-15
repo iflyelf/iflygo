@@ -1300,7 +1300,10 @@ docker compose up -d
 > Ed25519 设备密钥、重连令牌、改密、Join/SDP/ICE 转发、TURN 临时凭据、
 > 设备/会话管理均由 iFlyGo 提供。
 >
-> **Phase 2 内置 Web 客户端**：原生信令模式下，Web 客户端由 iFlyGo 直接提供
+> **Phase 2 内置 Web 客户端**：Web 客户端源码来自
+> `third_party/crossdesk-web-client`（LGPL-3.0，子模块），由
+> `scripts/sync_crossdesk_web.py` 三方合并到 `web/crossdesk` 并保留
+> PCM/麦克风/原生帧补丁。原生信令模式下由 iFlyGo 直接提供
 > （`/crossdesk/web/`），并自动注入原生 WSS/STUN 配置，无需单独部署静态站点。
 > 管理员在设备列表点「连接」会生成 60 秒一次性 join_ticket，Web 客户端免输设备密码；
 > 「授权」可把该免密连接权限授予普通 iFlyGo 用户，票据记录签发人/来源 IP/使用 IP。
@@ -1662,7 +1665,7 @@ iflygo-client run --tcp-relay off   # 等价 --data-plane udp
 - Windows 发布包（zip）内置 `wintun.dll`，解压即用
 - Android APK（`iflygo-android.apk`）由 `android.yml` 构建；手动触发/tag 时附加到 Release
 - `workflow_dispatch` 手动触发构建
-- `update-version.yml` 每天检测上游 Nebula 最新版本并自动开 PR
+- `update-version.yml` 每天检测 Nebula / upgrade_mgr / grdp / CrossDesk Web Client 上游并自动开 PR
 
 ## 🔗 上游子模块同步
 
@@ -1671,8 +1674,12 @@ iflygo-client run --tcp-relay off   # 等价 --data-plane udp
 | 子模块 | 路径 | 用途 | 跟随方式 |
 |---|---|---|---|
 | Nebula | `third_party/nebula`（`go.mod replace`） | 数据面引擎 | 自动：`update-version.yml` 检测最新 release → 更新子模块 + go.mod + `NEBULA_VERSION` → 开 PR；`scripts/patch_nebula.py` 修复 disabledTun 的测试 data race（幂等） |
-| upgrade_mgr | `third_party/upgrade_mgr` | 控制面/前端/CI 对齐参考 | 自动更新子模块开 PR，功能按 diff 手动移植（其 `internal/` 不可跨模块导入） |
+| upgrade_mgr | `third_party/upgrade_mgr` | 控制面/前端/CI 对齐参考 | 自动更新子模块并重新注入前端开 PR；Go 功能按 diff 手动移植（其 `internal/` 不可跨模块导入） |
 | grdp | `third_party/grdp`（`go.mod replace`） | Web RDP 客户端 | 子模块 + `scripts/patch_grdp.py` 构建时应用补丁（移除 CGO `import "C"`、删除 broken VNC `client/rfb.go`，以支持 `CGO_ENABLED=0`） |
+| CrossDesk Web Client | `third_party/crossdesk-web-client` | 内嵌 Web 远控（`web/crossdesk`） | 自动：跟踪 main → 子模块 + `scripts/sync_crossdesk_web.py` 三方合并 → 开 PR；冲突时失败，需人工解决 |
+
+> 完整的上游能力对照（含 CrossDesk Server、Coturn、Pion 等外部服务/核心库）见
+> [`docs/upstreams.md`](docs/upstreams.md)。
 
 **手动同步命令：**
 
@@ -1693,9 +1700,18 @@ git add third_party/upgrade_mgr && git commit
 cd third_party/grdp && git fetch --depth 1 origin master && git checkout FETCH_HEAD && cd ../..
 python3 scripts/patch_grdp.py third_party/grdp   # 重新应用 iflygo 补丁
 git add third_party/grdp && git commit
+
+# 更新 CrossDesk Web Client 并三方合并（保留 PCM/麦克风/原生帧补丁）
+cd third_party/crossdesk-web-client && git fetch --depth 1 origin main && git checkout FETCH_HEAD && cd ../..
+python3 scripts/sync_crossdesk_web.py
+node --check web/crossdesk/web_client.js
+git add third_party/crossdesk-web-client web/crossdesk
+git commit
 ```
 
-> 升级 Nebula / grdp 后如遇编译/行为不兼容，CI 会在 PR 中暴露，请审查后合并。
+> 升级 Nebula / grdp / CrossDesk Web Client 后如遇编译/行为不兼容，CI 会在 PR 中
+> 暴露，请审查后合并。CrossDesk 同步脚本检测到冲突会写入冲突标记并失败，
+> 解决后手动更新 `web/crossdesk/.upstream-commit` 再提交。
 > 注：grdp 子模块在克隆后是未打补丁的原始代码，**编译前必须运行 `make prepare`**（应用 grdp 补丁 + 前端注入）；CI/Docker 已自动执行。
 
 ## 🔐 安全

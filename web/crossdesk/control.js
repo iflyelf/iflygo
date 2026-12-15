@@ -19,9 +19,20 @@
     wheel_horizontal: 8,
   };
 
+  const CursorRenderMode = { hidden: 3, unknown: 4 };
+  const CursorHiddenReason = { systemSuppressed: 2, noPointingDevice: 3 };
   const TAP_MAX_DURATION = 300;
   const TAP_MOVE_TOLERANCE = 10;
+  const DOUBLE_TAP_RADIUS = 12;
   const PINCH_SPAN_TOLERANCE = 6;
+  const MOUSE_MODE_STORAGE_KEY = "crossdesk.mouseMode";
+
+  function loadMouseMode() {
+    try {
+      if (window.localStorage.getItem(MOUSE_MODE_STORAGE_KEY) === "absolute") return "absolute";
+    } catch (_) { /* Storage may be disabled. */ }
+    return "relative";
+  }
 
   const POINTER_INSET = 18;
   const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
@@ -257,9 +268,94 @@
     }
   }
 
+  class VirtualMousePanel {
+    constructor(control) {
+      this.control = control;
+      this.panel = document.getElementById("virtual-mouse");
+      this.locator = document.getElementById("cursor-locator");
+      this.hostPointerMissing = false;
+      this.bounds = null;
+      this.fixedPointer = false;
+      this.hotspot = null;
+      this.manualPosition = null;
+    }
+
+    layout(bounds = this.bounds) {
+      this.bounds = bounds;
+      this.hotspot = null;
+      if (bounds) this.place(bounds);
+
+      const { videoRect: rect, normalizedPos: point } = this.control.state;
+      if (!this.locator) return;
+      const fallback = this.hostPointerMissing && rect?.width && !this.control.viewOnly &&
+        this.control.isChannelOpen() && Number.isFinite(this.control.lastMouseInputAt);
+      this.locator.hidden = !this.hotspot && !fallback;
+      if (!this.locator.hidden) {
+        const tip = this.hotspot || { x: rect.left + point.x * rect.width, y: rect.top + point.y * rect.height };
+        this.locator.style.transform = `translate(${tip.x}px, ${tip.y}px)`;
+      }
+    }
+
+    place(bounds) {
+      const width = this.panel.offsetWidth, height = this.panel.offsetHeight;
+      const right = Math.max(bounds.left, bounds.right - width);
+      const bottom = Math.max(bounds.top, bounds.bottom - height);
+      let left = this.manualPosition?.x ?? right, top = this.manualPosition?.y ?? bottom;
+      const lift = 24, inset = 16;
+      if (this.fixedPointer) {
+        // Place against the centered, fitted desktop, independently of its pan and zoom.
+        const { video, videoContainer } = this.control.elements;
+        const fit = this.control.getRenderedVideoContentRect(video, videoContainer.getBoundingClientRect());
+        left = fit.right - Math.min(inset, fit.width / 2) - inset;
+        top = Math.min(bounds.top + (bounds.bottom - bounds.top) * 0.8 - height,
+          fit.bottom - Math.min(lift, fit.height / 2) + lift);
+      }
+      left = clamp(left, bounds.left, right);
+      top = clamp(top, bounds.top, bottom);
+      const headroom = this.fixedPointer ? lift : 0;
+      const kb = this.control.elements.virtualKeyboard?.getBoundingClientRect();
+      if (kb?.height && left < kb.right && left + width > kb.left && top - headroom < kb.bottom && top + height > kb.top) {
+        const above = kb.top - height - 6;
+        top = above >= bounds.top + headroom || kb.bottom + headroom + 6 > bottom
+          ? clamp(above, bounds.top, bottom) : kb.bottom + headroom + 6;
+      }
+      this.panel.style.left = left + "px";
+      this.panel.style.top = top + "px";
+      if (this.fixedPointer) this.hotspot = { x: left + inset, y: Math.max(bounds.top, top - lift) };
+    }
+
+    moveGripBy(dx, dy) {
+      if (this.fixedPointer || !this.bounds) return;
+      const rect = this.panel.getBoundingClientRect();
+      this.manualPosition = { x: rect.left + dx, y: rect.top + dy };
+      this.layout();
+    }
+
+    panDesktop(dx, dy) {
+      const rect = this.control.state.videoRect, tip = this.hotspot;
+      if (!tip || !rect?.width || !rect.height) return;
+      dx = clamp(dx, Math.min(0, tip.x - rect.right), Math.max(0, tip.x - rect.left));
+      dy = clamp(dy, Math.min(0, tip.y - rect.bottom), Math.max(0, tip.y - rect.top));
+      if (!dx && !dy) return;
+      const state = this.control.state;
+      state.freelyPanned = true;
+      this.control.setViewport(state.currentScale, state.currentTranslateX + dx, state.currentTranslateY + dy);
+    }
+
+    moveBy(dx, dy) {
+      if (!this.bounds || (!dx && !dy)) return;
+      this.control.ensureVideoRect();
+      if (this.hotspot) this.panDesktop(-dx, -dy);
+      else this.control.moveRelativePointer(dx, dy);
+      this.control.sendTouchMouseAction(MouseFlag.move);
+    }
+  }
+
   class ControlManager {
     constructor() {
       this.dataChannel = null;
+      this.viewOnly = false;
+      this.invertWheel = false;
       this.motionChannel = null;
       this.inputProtocol = false;
       this.inputEpoch = 0;
@@ -284,6 +380,7 @@
 
       this.virtualKeyTimers = new Map(); // Store timers for each key element
       this.virtualPresses = new Map();
+      this.fixedPointerDrag = null;
       this.wheelPhase = 2;
 
       this.state = {
@@ -297,7 +394,7 @@
         pointerLockToastTimer: null,
         videoRect: null,
         isMobile: false,
-        mobileControlMode: "relative", // "absolute" or "relative"
+        mobileControlMode: loadMouseMode(),
         touchGesture: null,
         touchLastPos: null,
         desktopPointerCalibrated: false,
@@ -307,7 +404,8 @@
         initialScale: 1.0,
         currentScale: 1.0,
         edgePanned: false,
-        lastDoubleTapTime: 0,
+        freelyPanned: false,
+        lastTap: null,
         // Pan state (for dragging zoomed image)
         initialPinchCenter: null,
         initialTranslateX: 0,
@@ -316,6 +414,7 @@
         currentTranslateY: 0,
       };
 
+      this.virtualMouse = new VirtualMousePanel(this);
       this.lockedPanel = new LockedPanelController(this);
 
       this.onPointerLockChange = this.onPointerLockChange.bind(this);
@@ -343,7 +442,12 @@
       video.style.pointerEvents = "auto";
       video.tabIndex = 0;
 
-      video.addEventListener("resize", () => this.constrainViewport());
+      video.addEventListener("resize", () => {
+        this.state.lastTap = null;
+        this.ensureVideoRect();
+        this.constrainViewport();
+        this.virtualMouse.layout();
+      });
       this.bindPointerLockEvents();
       this.bindPointerListeners();
       this.bindKeyboardListeners();
@@ -351,10 +455,28 @@
       this.setupVirtualKeyboard();
     }
 
+    setViewOnly(enabled) {
+      if (this.viewOnly === enabled) return;
+      this.cancelLocalInput();
+      this.hideVirtualKeyboard();
+      this.viewOnly = enabled;
+      this.elements.video.style.cursor = "";
+      this.state.desktopPointerCalibrated = false;
+      this.state.lastPointerPos = null;
+      if (enabled && document.pointerLockElement === this.elements.video) document.exitPointerLock?.();
+    }
+
     setDataChannel(channel) {
       if (channel !== this.dataChannel) {
         this.cancelLocalInput();
         this.resetZoom();
+        this.state.normalizedPos = { x: 0.5, y: 0.5 };
+        this.displayId = 0;
+        this.cursorSequence = null;
+        this.lastMouseInputAt = -Infinity;
+        this.virtualMouse.hostPointerMissing = false;
+        this.virtualMouse.layout();
+        this.elements.video.style.cursor = "";
         this.lockedPanel.reset();
         if (!channel && this.state.pointerLocked) {
           document.exitPointerLock?.();
@@ -372,6 +494,37 @@
       this.dataChannel = channel;
     }
 
+    receiveCursorState(state) {
+      if (!Number.isInteger(state?.seq) || state.seq < 0 || state.seq > 0xffffffff ||
+          (this.cursorSequence !== null && ((state.seq - this.cursorSequence) | 0) <= 0)) return;
+      this.cursorSequence = state.seq;
+      // Web streams include the cursor even when the native stream uses a
+      // separate cursor. Only replace an explicitly suppressed or absent pointer.
+      if ((state.display_id === this.displayId || state.display_id === -1) && state.render_mode !== CursorRenderMode.unknown) {
+        const missing = state.render_mode === CursorRenderMode.hidden &&
+          (state.hidden_reason === CursorHiddenReason.systemSuppressed || state.hidden_reason === CursorHiddenReason.noPointingDevice);
+        if (this.virtualMouse.hostPointerMissing !== missing) {
+          this.virtualMouse.hostPointerMissing = missing;
+          this.virtualMouse.layout();
+        }
+      }
+      // The host also sends shape-only heartbeats. In-flight samples must not
+      // pull an active local drag (or its following click) back to an older pixel.
+      if (state.position_update === false || state.position_valid !== true || state.display_id !== this.displayId ||
+          !Number.isFinite(state.x) || !Number.isFinite(state.y) || state.x < 0 || state.x > 1 || state.y < 0 || state.y > 1 ||
+          Date.now() - this.lastMouseInputAt < 300 || this.state.touchGesture || this.pressedMouseButtons.size ||
+          this.virtualPresses.size || this.isDraggingAnyElement()) return;
+      if (this.state.normalizedPos.x === state.x && this.state.normalizedPos.y === state.y) return;
+      this.state.normalizedPos = { x: state.x, y: state.y };
+      const pos = this.state.lockedPointerPos, rect = this.state.videoRect;
+      if (this.state.pointerLocked && !this.state.edgePanned && !this.lockedPanel.press && pos && this.isInsideVideo(pos.x, pos.y) &&
+          !this.isInsidePanel(pos.x, pos.y)) {
+        this.state.lockedPointerPos = { x: rect.left + state.x * rect.width, y: rect.top + state.y * rect.height };
+        this.updateLockedPointer(0, 0);
+      }
+      if (!this.virtualMouse.hotspot && this.virtualMouse.hostPointerMissing) this.virtualMouse.layout();
+    }
+
     setMotionChannel(channel) {
       this.clearPendingMotion();
       this.motionChannel = channel;
@@ -386,6 +539,7 @@
     }
 
     sendMotion(action) {
+      if (this.viewOnly) return;
       this.pendingMotion = action;
       if (this.motionTimer !== null) return;
       const flush = () => {
@@ -416,7 +570,8 @@
     }
 
     send(action) {
-      if (!this.isChannelOpen()) return false;
+      if (!this.isChannelOpen() || (this.viewOnly &&
+          (action.type === ControlType.mouse || action.type === ControlType.keyboard))) return false;
       try {
         // Button/key/display actions form barriers across the reliable and
         // motion streams. Their coordinates supersede pending older motion.
@@ -434,12 +589,23 @@
       }
     }
 
+    sendTouchMouseAction(flag, scroll = 0) {
+      const tip = this.virtualMouse.hotspot;
+      if (tip) {
+        this.ensureVideoRect();
+        this.updateNormalizedFromClient(tip.x, tip.y);
+      }
+      this.sendMouseAction({ ...this.state.normalizedPos, flag, scroll });
+    }
+
     sendMouseAction({ x, y, flag, scroll = 0 }) {
-      // Don't send mouse events while dragging UI elements
-      if (this.isDraggingAnyElement()) {
+      if (this.viewOnly || this.isDraggingAnyElement() || !Number.isFinite(x) || !Number.isFinite(y)) {
         return;
       }
 
+      this.lastMouseInputAt = Date.now();
+      this.state.normalizedPos = { x: clamp01(x), y: clamp01(y) };
+      if (!this.virtualMouse.hotspot && this.virtualMouse.hostPointerMissing) this.virtualMouse.layout();
       const numericFlag =
         typeof flag === "string"
           ? (MouseFlag[flag] ?? MouseFlag.move)
@@ -448,9 +614,8 @@
       const action = {
         type: ControlType.mouse,
         mouse: {
-          x: clamp01(x),
-          y: clamp01(y),
-          s: scroll | 0,
+          ...this.state.normalizedPos,
+          s: (numericFlag === MouseFlag.wheel_vertical && this.invertWheel ? -scroll : scroll) | 0,
           flag: numericFlag,
         },
       };
@@ -492,6 +657,9 @@
       }
       this.cancelLocalInput();
       this.resetZoom();
+      this.displayId = numericId;
+      this.virtualMouse.hostPointerMissing = false;
+      this.virtualMouse.layout();
       const action = {
         type: ControlType.display_id,
         display_id: numericId | 0,
@@ -500,7 +668,7 @@
     }
 
     sendRawMessage(raw) {
-      if (!this.isChannelOpen()) return false;
+      if (this.viewOnly || !this.isChannelOpen()) return false;
       try {
         this.dataChannel.send(raw);
         return true;
@@ -532,6 +700,7 @@
     onPointerLockChange() {
       this.state.pointerLocked =
         document.pointerLockElement === this.elements.video;
+      if (this.viewOnly && this.state.pointerLocked) { document.exitPointerLock?.(); return; }
       if (this.state.pointerLocked) {
         this.state.pointerLockFailed = false;
         this.ensureVideoRect();
@@ -541,7 +710,7 @@
         this.releaseKeyboardKeys();
         this.resetLockedPointer();
         this.state.videoRect = null;
-        if (this.state.mobileControlMode === "relative") this.showPointerLockToast(
+        if (!this.viewOnly && !this.virtualMouse.hotspot && this.state.mobileControlMode === "relative") this.showPointerLockToast(
           "已退出鼠标锁定，点击远程画面重新锁定",
           3000,
         );
@@ -552,6 +721,7 @@
       this.lockedPanel.reset();
       this.state.pointerLocked = false;
       this.state.lockedPointerPos = null;
+      this.elements.video.style.cursor = "";
       if (this.lockedCursor) this.lockedCursor.style.display = "none";
     }
 
@@ -676,7 +846,7 @@
     }
 
     onPointerDown(event) {
-      if (event.pointerType === "touch" || !this.isChannelOpen()) return;
+      if (this.viewOnly || event.pointerType === "touch" || !this.isChannelOpen()) return;
 
       const button = typeof event.button === "number" ? event.button : 0;
       if (button < 0 || button > 2) return;
@@ -684,9 +854,22 @@
       const { x, y } = this.getPointerPosition(event);
       this.ensureVideoRect();
       if (this.state.draggingPanel || this.isInsidePanel(x, y)) return;
+      if (this.virtualMouse.hotspot) {
+        event.preventDefault();
+        this.elements.video.focus?.({ preventScroll: true });
+        if (button === 0) {
+          this.fixedPointerDrag = { id: event.pointerId, x, y, moved: false };
+          if (event.pointerId != null) this.elements.video.setPointerCapture?.(event.pointerId);
+        } else {
+          this.pressedMouseButtons.add(button);
+          this.sendTouchMouseAction(this.buttonToFlag(button, true));
+        }
+        return;
+      }
       if (!this.isInsideVideo(x, y) && !(this.state.edgePanned && this.hasRelativeDesktopPointer())) return;
 
       event.preventDefault?.();
+      this.state.lastTap = null;
       this.elements.video.focus?.({ preventScroll: true });
       this.mapDesktopPointer(x, y);
       if (!this.state.pointerLocked) {
@@ -718,19 +901,35 @@
     }
 
     onPointerMove(event) {
-      if (event.pointerType === "touch") return;
+      if (this.viewOnly || event.pointerType === "touch" || !this.isChannelOpen()) return;
       const previous = this.state.pointerLocked ? this.state.lockedPointerPos : this.state.lastPointerPos;
       if (this.state.pointerLocked) {
         this.updateLockedPointer(event.movementX, event.movementY);
         if (this.lockedPanel.move(event)) return;
       }
       if (this.isDraggingAnyElement() || this.virtualPresses.size || this.state.pinchZoomActive) return;
+      if (this.virtualMouse.hotspot) {
+        const drag = this.fixedPointerDrag;
+        if (!drag || drag.id !== event.pointerId) return;
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+        if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+        drag.moved = true;
+        drag.x = event.clientX;
+        drag.y = event.clientY;
+        this.ensureVideoRect();
+        this.virtualMouse.panDesktop(dx, dy);
+        this.sendTouchMouseAction(MouseFlag.move);
+        return;
+      }
+      // Relative control starts with a click and pauses again when Esc releases the lock.
       if (!this.state.pointerLocked && !this.state.lastPointerPos &&
-          !this.state.pointerLockFailed && this.state.mobileControlMode !== "absolute") return;
-
+          !this.state.pointerLockFailed && this.state.mobileControlMode === "relative") return;
       const { x, y } = this.getPointerPosition(event);
       this.ensureVideoRect();
       if (!this.state.videoRect) return;
+      // Web video frames already include the host cursor. Keep the browser
+      // pointer available over letterboxing and local controls.
+      if (!this.state.pointerLocked) this.elements.video.style.cursor = this.isInsideVideo(x, y) ? "none" : "";
       const useClientDelta = previous && !this.state.pointerLocked;
       const dx = useClientDelta ? x - previous.x : event.movementX;
       const dy = useClientDelta ? y - previous.y : event.movementY;
@@ -741,6 +940,7 @@
         const crossingEdge = relative && (this.state.edgePanned || this.isInsideVideo(x - dx, y - dy));
         if (!this.isInsideVideo(x, y) && !crossingEdge) return;
       }
+      this.state.lastTap = null;
       if (relative && Number.isFinite(dx) && Number.isFinite(dy)) {
         if (previous && !this.state.edgePanned) this.updateNormalizedFromClient(previous.x, previous.y);
         this.moveRelativePointer(dx, dy);
@@ -758,6 +958,19 @@
       if (event.pointerType === "touch") return;
       if (this.state.pointerLocked && this.lockedPanel.up(event)) return;
       const button = typeof event.button === "number" ? event.button : 0;
+      if (this.virtualMouse.hotspot) {
+        if (button === 0 && this.fixedPointerDrag && this.fixedPointerDrag.id === event.pointerId) {
+          const { moved } = this.fixedPointerDrag;
+          this.fixedPointerDrag = null;
+          if (!moved) {
+            this.sendTouchMouseAction(MouseFlag.left_down);
+            this.sendTouchMouseAction(MouseFlag.left_up);
+          }
+        } else if (this.pressedMouseButtons.delete(button)) {
+          this.sendTouchMouseAction(this.buttonToFlag(button, false));
+        }
+        return;
+      }
       // A press in the black border or local UI must not release/click remotely.
       if (!this.pressedMouseButtons.has(button)) return;
       const { x, y } = this.getPointerPosition(event);
@@ -778,33 +991,41 @@
 
     onPointerCancel(event) {
       if (event.pointerType === "touch") return;
+      this.fixedPointerDrag = null;
       this.lockedPanel.reset();
       this.trackVirtualPresses(event, true);
       this.releaseMouseButtons();
     }
 
     onWheel(event) {
+      if (this.viewOnly) return;
       if (this.state.pointerLocked && this.lockedPanel.wheel(event)) return;
-      const now = Date.now();
-      if (now - this.state.lastWheelAt < 50) return;
-      this.state.lastWheelAt = now;
       const { x, y } = this.getPointerPosition(event);
       this.ensureVideoRect();
       if (this.isInsidePanel(x, y)) return;
-      if (!this.isInsideVideo(x, y) && !(this.state.edgePanned && this.hasRelativeDesktopPointer())) return;
-      this.mapDesktopPointer(x, y);
+      if (!this.virtualMouse.hotspot && !this.isInsideVideo(x, y) && !(this.state.edgePanned && this.hasRelativeDesktopPointer())) return;
 
       const isHorizontalWheel = event.deltaY === 0;
-      const scrollDelta = isHorizontalWheel ? event.deltaX : -event.deltaY;
+      // The host expects wheel notches and treats positive vertical steps as up.
+      const step = Math.sign(isHorizontalWheel ? event.deltaX : -event.deltaY);
+      if (!step) return;
+      event.preventDefault();
+      const now = Date.now();
+      if (now - this.state.lastWheelAt < 50) return;
+      this.state.lastWheelAt = now;
+      this.state.lastTap = null;
+      if (this.virtualMouse.hotspot) {
+        this.sendTouchMouseAction(isHorizontalWheel ? MouseFlag.wheel_horizontal : MouseFlag.wheel_vertical, step);
+        return;
+      }
+      this.mapDesktopPointer(x, y);
       this.sendMouseAction({
         ...this.state.normalizedPos,
         flag: isHorizontalWheel
           ? MouseFlag.wheel_horizontal
           : MouseFlag.wheel_vertical,
-        // Browser deltaY is positive when scrolling down; the host uses up.
-        scroll: scrollDelta,
+        scroll: step,
       });
-      event.preventDefault();
     }
 
     onTouchStart(event) {
@@ -813,7 +1034,8 @@
       if (!this.state.videoRect) return;
 
       const touches = Array.from(event.changedTouches);
-      const surface = this.state.mobileControlMode === "relative" ? this.visibleViewport() : this.state.videoRect;
+      // Pinch and pan belong to the entire viewport, including the letterbox.
+      const surface = this.visibleViewport();
       if (touches.some(touch => !containsPoint(surface, touch.clientX, touch.clientY) ||
           this.isInsidePanel(touch.clientX, touch.clientY))) {
         if (this.state.touchGesture) this.state.touchGesture.cancelled = true;
@@ -821,17 +1043,28 @@
       }
 
       event.preventDefault();
+      const absolute = !this.virtualMouse.hotspot && this.state.mobileControlMode === "absolute";
+      const absoluteMargin = absolute && touches.some(touch => !this.isInsideVideo(touch.clientX, touch.clientY));
       if (!this.state.touchGesture) {
         this.state.touchGesture = {
           startedAt: Date.now(),
           points: new Map(),
           moved: false,
-          cancelled: this.virtualPresses.size > 0 || !this.isInsideVideo(touches[0].clientX, touches[0].clientY),
+          viewportOnly: this.viewOnly || absoluteMargin,
+          cancelled: this.virtualPresses.size > 0 ||
+            (!this.virtualMouse.bounds && !this.isInsideVideo(touches[0].clientX, touches[0].clientY)),
         };
         const touch = touches[0];
         this.state.touchLastPos = { x: touch.clientX, y: touch.clientY };
-        if (this.state.mobileControlMode === "absolute") {
+        if (absolute && !this.state.touchGesture.viewportOnly && !this.virtualPresses.size) {
           this.updateNormalizedFromClient(touch.clientX, touch.clientY);
+          const last = this.state.lastTap, rect = this.state.videoRect;
+          if (touches.length === 1 && last && Date.now() - last.time < TAP_MAX_DURATION &&
+              Math.hypot(touch.clientX - (rect.left + last.point.x * rect.width),
+                         touch.clientY - (rect.top + last.point.y * rect.height)) <= DOUBLE_TAP_RADIUS) {
+            this.state.normalizedPos = { ...last.point };
+            this.state.touchGesture.snappedToLastTap = true;
+          }
           this.sendMouseAction({
             ...this.state.normalizedPos,
             flag: MouseFlag.move,
@@ -839,6 +1072,10 @@
         }
       }
       const gesture = this.state.touchGesture;
+      if (absoluteMargin) {
+        gesture.cancelled = true;
+        gesture.snappedToLastTap = false;
+      }
       for (const touch of touches) {
         gesture.points.set(touch.identifier, {
           x: touch.clientX,
@@ -853,8 +1090,14 @@
       }
 
       if (gesture.points.size > 1) {
+        if (gesture.snappedToLastTap) {
+          const first = gesture.points.values().next().value;
+          this.updateNormalizedFromClient(first.x, first.y);
+          this.sendTouchMouseAction(MouseFlag.move);
+          gesture.snappedToLastTap = false;
+        }
         this.state.touchLastPos = null;
-        this.state.lastDoubleTapTime = 0;
+        this.state.lastTap = null;
         this.onPinchStart(event);
       }
     }
@@ -873,6 +1116,7 @@
           gesture.cancelled = true;
         }
       }
+      const surface = this.viewOnly || this.virtualMouse.hotspot || this.state.mobileControlMode === "relative" ? this.visibleViewport() : this.state.videoRect;
       for (const touch of Array.from(touches)) {
         const start = gesture.points.get(touch.identifier);
         if (!start) {
@@ -888,7 +1132,7 @@
         }
         if (
           this.isInsidePanel(touch.clientX, touch.clientY) ||
-          !this.isInsideVideo(touch.clientX, touch.clientY)
+          !containsPoint(surface, touch.clientX, touch.clientY)
         ) {
           gesture.cancelled = true;
         }
@@ -917,22 +1161,25 @@
         return;
       }
 
+      if (gesture.viewportOnly) return;
       const touch = Array.from(event.touches).find((touch) =>
         gesture.points.has(touch.identifier),
       );
       if (!touch || this.isDraggingAnyElement()) return;
 
-      if (this.state.mobileControlMode === "absolute") {
+      if (!gesture.moved) return;
+      if (!this.virtualMouse.hotspot && this.state.mobileControlMode === "absolute" && !this.virtualPresses.size) {
         if (!this.isInsideVideo(touch.clientX, touch.clientY) || this.isInsidePanel(touch.clientX, touch.clientY)) return;
         this.panAboveKeyboard(touch.clientX, touch.clientY);
         this.updateNormalizedFromClient(touch.clientX, touch.clientY);
       } else if (this.state.touchLastPos) {
         const deltaX = touch.clientX - this.state.touchLastPos.x;
         const deltaY = touch.clientY - this.state.touchLastPos.y;
-        this.moveRelativePointer(deltaX, deltaY);
+        if (this.virtualMouse.hotspot) this.virtualMouse.panDesktop(deltaX, deltaY);
+        else this.moveRelativePointer(deltaX, deltaY);
       }
       this.state.touchLastPos = { x: touch.clientX, y: touch.clientY };
-      this.sendMouseAction({ ...this.state.normalizedPos, flag: MouseFlag.move });
+      this.sendTouchMouseAction(MouseFlag.move);
     }
 
     onTouchEnd(event) {
@@ -955,29 +1202,24 @@
       this.state.touchLastPos = null;
       const now = Date.now();
       if (gesture.cancelled || now - gesture.startedAt > TAP_MAX_DURATION) {
-        this.state.lastDoubleTapTime = 0;
+        this.state.lastTap = null;
         return;
       }
 
       // Wait for all fingers so a two-finger tap never sends a left click first.
       const button = gesture.points.size === 2 ? 2 : 0;
-      this.sendMouseAction({
-        ...this.state.normalizedPos,
-        flag: this.buttonToFlag(button, true),
-      });
-      this.sendMouseAction({
-        ...this.state.normalizedPos,
-        flag: this.buttonToFlag(button, false),
-      });
+      if (!this.viewOnly) {
+        this.sendTouchMouseAction(this.buttonToFlag(button, true));
+        this.sendTouchMouseAction(this.buttonToFlag(button, false));
+      }
 
-      if (button === 0) {
-        if (
-          this.state.lastDoubleTapTime &&
-          now - this.state.lastDoubleTapTime < 300
-        ) {
+      if (button === 0 && !this.virtualMouse.hotspot) {
+        const first = gesture.points.values().next().value, last = this.state.lastTap;
+        if (last && now - last.time < TAP_MAX_DURATION &&
+            Math.hypot(first.x - last.x, first.y - last.y) <= DOUBLE_TAP_RADIUS) {
           this.resetZoom();
         } else {
-          this.state.lastDoubleTapTime = now;
+          this.state.lastTap = { ...first, time: now, point: { ...this.state.normalizedPos } };
         }
       }
     }
@@ -1081,7 +1323,7 @@
       document.addEventListener(
         "keydown",
         (event) => {
-          if (!this.isChannelOpen()) return;
+          if (this.viewOnly || !this.isChannelOpen()) return;
           if (this.isLocalKeyboardTarget(event.target)) return;
           if (window.CrossDeskClipboard?.handleKeyDown(event)) return;
 
@@ -1100,7 +1342,7 @@
       document.addEventListener(
         "keyup",
         (event) => {
-          if (!this.isChannelOpen()) return;
+          if (this.viewOnly || !this.isChannelOpen()) return;
           const key = event.keyCode ?? 0;
           if (!this.pressedKeyboardKeys.delete(key)) return;
 
@@ -1118,8 +1360,12 @@
       if (mode !== "absolute" && mode !== "relative") return;
       this.cancelLocalInput();
       this.state.mobileControlMode = mode;
+      try {
+        window.localStorage.setItem(MOUSE_MODE_STORAGE_KEY, mode);
+      } catch (_) { /* Keep the selection in memory when storage is unavailable. */ }
       this.state.lastPointerPos = null;
       this.state.pointerLockFailed = false;
+      this.elements.video.style.cursor = "";
       if (mode === "absolute" && this.state.pointerLocked) document.exitPointerLock?.();
     }
 
@@ -1138,11 +1384,12 @@
               this.virtualPresses.has(button) || (event.button != null && event.button !== 0)) return;
           const point = event.targetTouches?.[0] || event.changedTouches?.[0] || event;
           event.preventDefault();
+          this.state.lastTap = null;
           this.virtualPresses.set(button, { key, id: point.identifier, x: point.clientX,
             y: point.clientY, remainder: 0 });
           button.classList?.add("is-pressed");
           if (this.state.touchGesture) this.state.touchGesture.cancelled = true;
-          if (key !== null) this.sendMouseAction({ ...this.state.normalizedPos, flag: this.buttonToFlag(key, true) });
+          if (key !== null) this.sendTouchMouseAction(this.buttonToFlag(key, true));
         };
         button.addEventListener("touchstart", start, { passive: false });
         button.addEventListener("mousedown", start);
@@ -1151,8 +1398,8 @@
           if (event.detail !== 0 || !this.isChannelOpen() || this.virtualPresses.has(button)) return;
           if (key === null) this.stepVirtualWheel(1);
           else {
-            this.sendMouseAction({ ...this.state.normalizedPos, flag: this.buttonToFlag(key, true) });
-            this.sendMouseAction({ ...this.state.normalizedPos, flag: this.buttonToFlag(key, false) });
+            this.sendTouchMouseAction(this.buttonToFlag(key, true));
+            this.sendTouchMouseAction(this.buttonToFlag(key, false));
           }
         });
       }
@@ -1239,7 +1486,7 @@
     }
 
     handleVirtualKeyPress(keyElement, isDown) {
-      if (isDown && !this.isChannelOpen()) return;
+      if (isDown && (this.viewOnly || !this.isChannelOpen())) return;
       const keyCode = parseInt(keyElement.getAttribute("data-keycode"), 10);
       if (isNaN(keyCode)) return;
 
@@ -1305,6 +1552,8 @@
     }
 
     cancelLocalInput() {
+      this.fixedPointerDrag = null;
+      this.state.lastTap = null;
       window.CrossDeskClipboard?.cancelPaste();
       for (const [button, press] of this.virtualPresses) this.releaseVirtualPress(button, press);
       this.releaseMouseButtons();
@@ -1332,7 +1581,7 @@
     sendWheelSteps(steps) {
       // One remote wheel unit for every 10 CSS pixels. Down is negative on the host.
       for (let i = 0; i < Math.min(Math.abs(steps), 32); i++) {
-        this.sendMouseAction({ ...this.state.normalizedPos, flag: MouseFlag.wheel_vertical, scroll: -Math.sign(steps) });
+        this.sendTouchMouseAction(MouseFlag.wheel_vertical, -Math.sign(steps));
       }
     }
 
@@ -1363,15 +1612,19 @@
           this.sendWheelSteps(steps);
         } else if (dx || dy) {
           this.ensureVideoRect();
-          this.moveRelativePointer(dx * 2, dy * 2);
-          this.sendMouseAction({ ...this.state.normalizedPos, flag: MouseFlag.move });
+          if (this.virtualMouse.bounds) {
+            this.virtualMouse.moveBy(dx, dy);
+          } else {
+            this.moveRelativePointer(dx * 2, dy * 2);
+            this.sendMouseAction({ ...this.state.normalizedPos, flag: MouseFlag.move });
+          }
         }
       }
     }
 
     releaseVirtualPress(button, press) {
       if (press.key !== null) {
-        this.sendMouseAction({ ...this.state.normalizedPos, flag: this.buttonToFlag(press.key, false) });
+        this.sendTouchMouseAction(this.buttonToFlag(press.key, false));
       }
       this.virtualPresses.delete(button);
       button.classList?.remove("is-pressed");
@@ -1507,9 +1760,23 @@
 
         // Limit scale between 1.0x (initial size) and 3x
         const clampedScale = Math.max(1.0, Math.min(3.0, newScale));
-        if (clampedScale === 1) {
+        // A two-finger pan at fit may slightly change the distance between fingers.
+        if (this.virtualMouse.fixedPointer && this.state.initialScale === 1 && this.state.currentScale === 1 &&
+            Math.abs(currentDistance - this.state.initialPinchDistance) < PINCH_SPAN_TOLERANCE) {
+          this.state.freelyPanned = true;
+          this.setViewport(1, this.state.initialTranslateX + currentCenter.x - this.state.initialPinchCenter.x,
+            this.state.initialTranslateY + currentCenter.y - this.state.initialPinchCenter.y);
+        } else if (clampedScale === 1) {
+          this.state.freelyPanned = false;
           this.state.edgePanned = false;
           this.setViewport(1, 0, 0);
+        } else if (this.virtualMouse.fixedPointer) {
+          const container = this.elements.videoContainer.getBoundingClientRect();
+          const centerX = container.left + container.width / 2, centerY = container.top + container.height / 2;
+          const ratio = clampedScale / this.state.initialScale;
+          this.setViewport(clampedScale,
+            currentCenter.x - centerX - (this.state.initialPinchCenter.x - centerX - this.state.initialTranslateX) * ratio,
+            currentCenter.y - centerY - (this.state.initialPinchCenter.y - centerY - this.state.initialTranslateY) * ratio);
         } else {
           this.setViewport(clampedScale,
             this.state.initialTranslateX + currentCenter.x - this.state.initialPinchCenter.x,
@@ -1595,7 +1862,7 @@
     }
 
     constrainViewport() {
-      if (this.state.edgePanned || this.state.currentScale > 1) {
+      if (this.state.freelyPanned || this.state.edgePanned || this.state.currentScale > 1) {
         this.setViewport(this.state.currentScale, this.state.currentTranslateX, this.state.currentTranslateY);
       }
     }
@@ -1607,7 +1874,11 @@
       const base = this.getRenderedVideoContentRect(video, container);
       let maxX = base.width * (scale - 1) / 2;
       let maxY = base.height * (scale - 1) / 2, minY = -maxY;
-      if (this.state.edgePanned) {
+      if (this.state.freelyPanned) {
+        maxX = Math.max(0, (container.width + base.width * scale) / 2 - 1);
+        maxY = Math.max(0, (container.height + base.height * scale) / 2 - 1);
+        minY = -maxY;
+      } else if (this.state.edgePanned) {
         if (scale > 1) maxX += POINTER_INSET;
         const view = this.visibleViewport(container);
         const bottom = this.viewportBottom(view);
@@ -1626,15 +1897,23 @@
       this.state.currentTranslateY = y;
       video.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
       this.ensureVideoRect();
+      this.virtualMouse.layout();
     }
 
     resetZoom() {
-      this.state.lastDoubleTapTime = 0;
+      const viewChanged = this.state.currentScale !== 1 ||
+        this.state.currentTranslateX !== 0 || this.state.currentTranslateY !== 0;
+      this.state.lastTap = null;
       this.state.edgePanned = false;
+      this.state.freelyPanned = false;
       this.state.currentScale = this.state.initialScale = 1;
       this.state.currentTranslateX = this.state.currentTranslateY = 0;
       this.state.initialTranslateX = this.state.initialTranslateY = 0;
       if (this.elements.video) this.elements.video.style.transform = "";
+      if (viewChanged) {
+        this.ensureVideoRect();
+        this.virtualMouse.layout();
+      }
     }
   }
 

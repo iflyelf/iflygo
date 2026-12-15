@@ -1,7 +1,9 @@
 name: 自动更新依赖
 
 # 自动跟随上游：Nebula 更新到最新 release（子模块 + go.mod + NEBULA_VERSION），
-# upgrade_mgr 更新子模块到最新 main（供人工对齐功能）。均为开 PR 供审查，不直接合并。
+# upgrade_mgr 更新子模块到最新 main 并重新注入前端，grdp 跟踪最新 release，
+# CrossDesk Web Client 更新子模块并三方合并到 web/crossdesk。
+# 均为开 PR 供审查，不直接合并。
 on:
   workflow_dispatch:
   schedule:
@@ -75,6 +77,11 @@ jobs:
           git fetch --depth 1 origin main
           git checkout FETCH_HEAD
 
+      - name: 重新注入前端
+        run: |
+          python3 scripts/inject_tunnel_frontend.py
+          node --check web/dist/assets/app.js
+
       - name: 创建 PR
         uses: peter-evans/create-pull-request@v7
         with:
@@ -82,7 +89,7 @@ jobs:
           commit-message: "chore(deps): 同步 upgrade_mgr 子模块到最新"
           branch: chore/upgrade-mgr-sync
           title: "chore(deps): 同步 upgrade_mgr 子模块"
-          body: "upgrade_mgr 上游有更新，请人工对齐相关功能（其 internal/ 包不可跨模块导入，需按 diff 移植）。"
+          body: "upgrade_mgr 上游有更新，已同步子模块并重新注入隧道/CrossDesk/Liaison 前端。\n\n其 internal/ 包不可跨模块导入，相关 Go 侧功能仍需按 diff 人工对齐。"
           delete-branch: true
 
   grdp:
@@ -131,4 +138,37 @@ jobs:
           branch: chore/grdp-sync
           title: "chore(deps): 同步 grdp 子模块"
           body: "grdp 上游有新 release。\n\n合并后 CI 会在构建时自动应用 scripts/patch_grdp.py 补丁（移除 CGO、删除 broken VNC），无需手动处理。"
+          delete-branch: true
+
+  crossdesk_web:
+    name: 同步 CrossDesk Web Client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+
+      - name: 更新子模块到最新 main
+        run: |
+          cd third_party/crossdesk-web-client
+          # 三方合并需要上一版 base commit，浅克隆时补全历史。
+          git fetch --unshallow origin 2>/dev/null || true
+          git fetch --depth 1 origin main
+          git checkout FETCH_HEAD
+
+      - name: 同步嵌入式 Web 资源
+        run: |
+          python3 scripts/sync_crossdesk_web.py
+          node --check web/crossdesk/web_client.js
+          node --check web/crossdesk/control.js
+          node --check web/crossdesk/session_controls.js
+
+      - name: 创建 PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.SYNC_PAT }}
+          commit-message: "chore(deps): 同步 CrossDesk Web Client 到最新"
+          branch: chore/crossdesk-web-sync
+          title: "chore(deps): 同步 CrossDesk Web Client"
+          body: "CrossDesk Web Client 上游有更新。\n\n已更新子模块、三方合并 web/crossdesk（保留麦克风/PCM/原生帧等 iFlyGo 补丁）并更新 .upstream-commit。若同步脚本检测到冲突会直接失败，请按提示人工解决后重跑。"
           delete-branch: true

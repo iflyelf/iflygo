@@ -150,7 +150,7 @@
     orgSelTeam: null, orgTeamMembers: null, orgTeamPerms: null, orgNewField: null,
     flyiamUsers: null, flyiamQuery: '', flyiamErr: '', hostGroupOptions: [],
     hostFacets: null, hostListFacets: null,
-    hostFilter: { app_code: [], biz_group: [], os_family: [], account: [], agent_status: [], upgrade_status: [] },
+    hostFilter: { app_code: [], biz_group: [], os_family: [], account: [], agent_status: [], upgrade_status: [], agent_build_version: [] },
     extbinDraft: null, extbinHosts: null, extbinTTL: null,
     extbinAllowPrivate: null, extbinCIDRs: null, extbinQuery: '', extbinPage: 1,
     orgUserQ: '', orgUserForm: null, orgRoleForm: null, orgGroupForm: null,
@@ -2897,6 +2897,7 @@
       "$localUrl = ''",
       "$fullUrl = ''",
       "if ($base) {",
+      "  $env:UPGRADE_MGR_EXTERNAL_URL = $base",
       "  $b = $base.TrimEnd('/')",
       "  $localUrl = $b + '" + WINDOWS_INSTALL_SCRIPT_PLATFORM_URL + "?local=1'",
       "  $fullUrl = $b + '" + WINDOWS_INSTALL_SCRIPT_PLATFORM_URL + "'",
@@ -3010,13 +3011,18 @@
       'f=$(mktemp /tmp/node_exporter-install.XXXXXX.sh)',
       'trap \'rm -f "$f"\' EXIT',
       'download() {',
+      '  rm -f "$f"',
       '  if command -v curl >/dev/null 2>&1; then',
-      '    curl -fsSL --connect-timeout 10 "$1" -o "$f"',
-      '  elif command -v wget >/dev/null 2>&1; then',
-      '    wget -q -T 30 -O "$f" "$1"',
-      '  else',
-      '    echo "需要 curl 或 wget" >&2; return 1',
+      '    if curl -fsSL --connect-timeout 10 -m 60 -o "$f" "$1" && [ -s "$f" ]; then return 0; fi',
+      '    echo "WARN: curl 下载失败，尝试 wget" >&2',
+      '    rm -f "$f"',
       '  fi',
+      '  if command -v wget >/dev/null 2>&1; then',
+      '    if wget -q -c -T 30 -O "$f" "$1" && [ -s "$f" ]; then return 0; fi',
+      '    rm -f "$f"',
+      '  fi',
+      '  echo "需要 curl 或 wget 下载安装脚本" >&2',
+      '  return 1',
       '}',
       'errors=""',
       'try() {',
@@ -3375,7 +3381,8 @@
       state.hostFilter = {
         app_code: asList(p.app_code), biz_group: asList(p.biz_group),
         os_family: asList(p.os_family), account: asList(p.account),
-        agent_status: asList(p.agent_status), upgrade_status: asList(p.upgrade_status)
+        agent_status: asList(p.agent_status), upgrade_status: asList(p.upgrade_status),
+        agent_build_version: asList(p.agent_build_version)
       };
       state.hostPage = n('page', 1);
     } else if (r.view === 'components') {
@@ -3416,6 +3423,7 @@
       addAll('app_code', hf.app_code); addAll('biz_group', hf.biz_group);
       addAll('os_family', hf.os_family); addAll('account', hf.account);
       addAll('agent_status', hf.agent_status); addAll('upgrade_status', hf.upgrade_status);
+      addAll('agent_build_version', hf.agent_build_version);
       add('page', state.hostPage > 1 ? state.hostPage : '');
     } else if (state.view === 'components') {
       add('q', state.compQ); add('page', state.compPage > 1 ? state.compPage : '');
@@ -3796,9 +3804,18 @@
       ['failed', '升级失败'],
       ['none', '未升级']
     ];
+    // 构建版本：选项来自 Agent 版本分布，点击分布行也会自动选中。
+    var buildVersionSeen = {};
+    var buildVersionOptions = [];
+    ((state.agentStats && state.agentStats.list) || []).forEach(function (x) {
+      var v = String(x.version || '').trim();
+      if (!v || buildVersionSeen[v]) return;
+      buildVersionSeen[v] = true;
+      buildVersionOptions.push([v, v]);
+    });
     var clearAll = function () {
       state.q = '';
-      state.hostFilter = { app_code: [], biz_group: [], os_family: [], account: [], agent_status: [], upgrade_status: [] };
+      state.hostFilter = { app_code: [], biz_group: [], os_family: [], account: [], agent_status: [], upgrade_status: [], agent_build_version: [] };
       state.hostPage = 1;
       loadHosts();
     };
@@ -3845,6 +3862,7 @@
     var filterBar = h('div', { class: 'toolbar filter-bar' }, [
       hostFilterTag('agent_status', 'Agent 状态', statusOptions),
       hostFilterTag('upgrade_status', '升级状态', upgradeStatusOptions),
+      hostFilterTag('agent_build_version', '构建版本', buildVersionOptions),
       hostFilterTag('app_code', 'app_code', facetOptions('app_code'), 'app_code'),
       hostFilterTag('biz_group', '业务组', facetOptions('biz_group'), 'biz_group'),
       hostFilterTag('os_family', 'OS', osFacetOptions()),
@@ -3861,7 +3879,7 @@
       // 支持「按筛选条件全选」，删除走服务端后台作业（刷新页面不中断）。
       async: HOST_DELETE_JOB,
       allowForce: true,
-      confirmText: '删除后将级联删除这些主机的任务/指令历史，并撤销 Agent 凭据，无法恢复。\n存在未完成任务或指令的主机会被跳过。\n在线/维护中的主机默认受保护，需勾选「强制删除在线主机」。',
+      confirmText: '删除后将级联删除这些主机的任务/指令历史，并撤销 Agent 凭据，无法恢复。\n在线/维护中的主机、存在未完成任务或指令的主机默认受保护，需勾选「强制删除（含在线/有任务主机）」。',
       label: function (x) { return x.exit_ip || x.ip; },
       onDone: function (wholePage) {
         if (wholePage && state.hostPage > 1) state.hostPage--;
@@ -4250,7 +4268,17 @@
     }
     var rows = (st.list || []).map(function (x) {
       return [
-        x.version || '未知',
+        x.version ? h('a', {
+          href: '#', title: '在主机列表中筛选该构建版本',
+          onclick: function (ev) {
+            ev.preventDefault();
+            state.hostFilter = state.hostFilter || {};
+            state.hostFilter.agent_build_version = [x.version];
+            state.hostPage = 1;
+            loadHosts();
+            if (window.scrollTo) window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        }, [x.version]) : '未知',
         x.os || '-',
         x.arch || '-',
         x.count || 0,
@@ -4303,7 +4331,8 @@
       h('h3', {}, ['Agent 自升级']),
       hint('服务端目标版本：' + target + '。旧 Agent 会收到 self_update 指令，下载与当前架构匹配的二进制、校验 SHA256、备份并替换后自动重启。' +
         '升级期间主机会进入维护窗口；新 Agent 心跳上报构建哈希后，指令自动标记成功。' +
-        '自动升级：' + (state.agentAutoUpdate ? '已开启（心跳发现旧版本时自动下发）' : '未开启（可在“设置”页开启 agent.auto_update）')),
+        '自动升级：' + (state.agentAutoUpdate ? '已开启（心跳发现旧版本时自动下发）' : '未开启（可在“设置”页开启 agent.auto_update）') +
+        ' 超过 100 台时会自动错峰在 30 分钟内下发，避免同时下载与重启。'),
       h('div', { class: 'toolbar' }, [
         h('button', { class: 'btn', onclick: function () { upgradeAgents(null); } }, ['升级全部旧 Agent']),
         h('span', { class: 'muted' }, ['只下发仍不是目标二进制哈希的 Agent；已有任务/指令在执行的主机会跳过。'])
@@ -4322,6 +4351,9 @@
       .then(function (d) {
         var out = '已下发 ' + d.enqueued + ' 台 Agent 自升级';
         if (d.skipped_count) out += '，跳过 ' + d.skipped_count + ' 台';
+        if (d.staggered) {
+          out += '\n已启用错峰：约 ' + Math.round((d.spread_seconds || 1800) / 60) + ' 分钟内陆续下发';
+        }
         if (d.skipped && d.skipped.length) {
           out += '\n\n' + d.skipped.slice(0, 8).map(function (s) {
             return (s.ip || s.host_id) + '：' + s.reason;
@@ -4656,7 +4688,7 @@
     var online = String(host.agent_status || '').toLowerCase() === 'online';
     var msg = '确定删除主机 ' + (host.exit_ip || host.ip) + ' 吗？\n\n' +
       '删除后将级联删除该主机的任务/指令历史，并撤销 Agent 凭据，无法恢复。\n' +
-      '如果主机存在未完成任务或指令，删除会被拒绝。';
+      '如果主机在线、维护中或存在未完成任务/指令，普通删除会被拒绝，需强制删除。';
     if (online) {
       msg += '\n\n⚠️ 该主机当前在线，普通删除会被拒绝；确认后将执行强制删除。';
     }
@@ -4674,8 +4706,10 @@
       })
       .catch(function (e) {
         var m = String(e.message || '');
-        if (!force && (m.indexOf('在线') >= 0 || m.indexOf('维护') >= 0) &&
-          confirm('该主机在线或维护中，普通删除被拒绝。\n\n是否强制删除？')) {
+        var protected = m.indexOf('在线') >= 0 || m.indexOf('维护') >= 0 ||
+          m.indexOf('任务') >= 0 || m.indexOf('指令') >= 0;
+        if (!force && protected && confirm('普通删除被拒绝：' + m +
+          '\n\n是否强制删除？强制删除会同时清理该主机的未完成任务/指令。')) {
           doDeleteHost(host, true);
           return;
         }
@@ -4784,7 +4818,7 @@
     }
     var lines = [
       h('h3', { style: 'margin-top:18px' }, ['生成接入脚本（自动化）']),
-      hint('脚本使用永久自动化令牌，可重复执行并强制重新注册主机；令牌在首次执行时自动创建，无需先点「生成接入脚本」（该按钮仅用于主动轮换）。Linux 自动识别架构，安装 Agent + Node Exporter；Linux 脚本与 Windows 安装器在终端无参数运行都会显示 1/2/3/4 数字菜单。两者都先安装 Agent，再清理旧监控，避免失联；安装/更新完成后自动探测 16666/metrics（3 秒超时、最多 10 次），成功显示 ✅，失败打印端口与服务诊断。仅使用控制台内网地址下载。'),
+      hint('脚本使用永久自动化令牌，可重复执行并强制重新注册主机；令牌在首次执行时自动创建，无需先点「生成接入脚本」（该按钮仅用于主动轮换）。Linux 接入提供 curl、wget 与自动回退（curl 失败切 wget）三种命令，按目标机情况选择，脚本自动识别架构与旧内核（2.x 用 legacy）；安装 Agent + Node Exporter；下方另提供仅接入 Agent 的命令（不安装监控客户端、不清理旧监控）；Windows 另提供含下载并且显式带 --server 的 PowerShell / CMD 一键命令；Linux 脚本与 Windows 安装器在终端无参数运行都会显示 1/2/3/4 数字菜单。两者都先安装 Agent，再清理旧监控，避免失联；安装/更新完成后自动探测 16666/metrics（3 秒超时、最多 10 次），成功显示 ✅，失败打印端口与服务诊断。仅使用控制台内网地址下载。'),
       state.installScriptErr ? h('div', { class: 'err', role: 'alert' }, [state.installScriptErr]) : null,
       h('div', { class: 'toolbar' }, [
         h('button', {
@@ -4795,14 +4829,81 @@
     ];
     if (d) {
       var base = d.base_url || '';
-      var linux = 'curl -fsSL -m 3 --retry 3 "' + (d.linux_url || '') + '" | bash -s -- install -y --server "' + base + '"';
-      var win = 'install-windows-monitor.exe install -y --server "' + base + '"';
+      // 同时提供 curl / wget / 自动回退三种写法，按目标机已有工具选择；
+      // 脚本自身再自动识别架构与旧内核（2.x 自动使用 legacy Agent）。
+      var linuxUrl = d.linux_url || '';
+      var linuxServer = base ? ' --server "' + base + '"' : '';
+      var linuxCurl = 'curl -fsSL -m 3 --retry 3 "' + linuxUrl + '" | bash -s -- install -y' + linuxServer;
+      var linuxWget = [
+        '(',
+        'f=$(mktemp "${TMPDIR:-/tmp}/install-monitor.XXXXXX.sh") || exit 1',
+        'trap \'rm -f "$f"\' EXIT',
+        'wget -q -c -T 30 -O "$f" "' + linuxUrl + '" && bash "$f" install -y' + linuxServer,
+        ')'
+      ].join('\n');
+      var linuxAuto = [
+        '(',
+        'f=$(mktemp "${TMPDIR:-/tmp}/install-monitor.XXXXXX.sh") || exit 1',
+        'trap \'rm -f "$f"\' EXIT',
+        'if command -v curl >/dev/null 2>&1 && curl -fsSL -m 3 --retry 3 -o "$f" "' + linuxUrl + '"; then :',
+        'elif command -v wget >/dev/null 2>&1 && wget -q -c -T 30 -O "$f" "' + linuxUrl + '"; then :',
+        'else echo "需要 curl 或 wget 且下载成功" >&2; exit 1; fi',
+        'bash "$f" install -y' + linuxServer,
+        ')'
+      ].join('\n');
+      var winLocal = 'install-windows-monitor.exe install --server "' + base + '"';
+      // PowerShell 2.0 兼容（Server 2008 R2）：用 .NET WebClient 下载，不使用 iwr。
+      var winPs = '$f="$env:TEMP' + '\\install-windows-monitor.exe"; ' +
+        '(New-Object Net.WebClient).DownloadFile(\'' + (d.windows_url || '') + '\',$f); ' +
+        '& $f install --server \'' + base + '\'';
+      // CMD 一键：certutil 下载到固定无空格路径，再用 --server 指定控制台地址。
+      // 不使用引号，便于直接粘贴到 CMD（也方便临时通过远程执行工具下发）。
+      var winCmd = 'certutil -urlcache -f ' + (d.windows_url || '') +
+        ' C:\\Windows\\Temp\\iw.exe && C:\\Windows\\Temp\\iw.exe install --server ' + base;
+      // 仅接入 Agent：复用同一脚本/安装器，动作改为 agent；不安装 Node Exporter / Windows Exporter，也不清理旧监控。
+      var linuxAgentCurl = 'curl -fsSL -m 3 --retry 3 "' + linuxUrl + '" | bash -s -- agent' + linuxServer;
+      var linuxAgentWget = [
+        '(',
+        'f=$(mktemp "${TMPDIR:-/tmp}/install-monitor.XXXXXX.sh") || exit 1',
+        'trap \'rm -f "$f"\' EXIT',
+        'wget -q -c -T 30 -O "$f" "' + linuxUrl + '" && bash "$f" agent' + linuxServer,
+        ')'
+      ].join('\n');
+      var linuxAgentAuto = [
+        '(',
+        'f=$(mktemp "${TMPDIR:-/tmp}/install-monitor.XXXXXX.sh") || exit 1',
+        'trap \'rm -f "$f"\' EXIT',
+        'if command -v curl >/dev/null 2>&1 && curl -fsSL -m 3 --retry 3 -o "$f" "' + linuxUrl + '"; then :',
+        'elif command -v wget >/dev/null 2>&1 && wget -q -c -T 30 -O "$f" "' + linuxUrl + '"; then :',
+        'else echo "需要 curl 或 wget 且下载成功" >&2; exit 1; fi',
+        'bash "$f" agent' + linuxServer,
+        ')'
+      ].join('\n');
+      var winAgentPs = '$f="$env:TEMP' + '\\install-windows-monitor.exe"; ' +
+        '(New-Object Net.WebClient).DownloadFile(\'' + (d.windows_url || '') + '\',$f); ' +
+        '& $f agent --server \'' + base + '\'';
+      var winAgentCmd = 'certutil -urlcache -f ' + (d.windows_url || '') +
+        ' C:\\Windows\\Temp\\iw.exe && C:\\Windows\\Temp\\iw.exe agent --server ' + base;
+      var winAgentLocal = 'install-windows-monitor.exe agent --server "' + base + '"';
       lines.push(h('div', {}, [
         hint('永久令牌：' + (d.token_prefix || '') + '。重新生成会轮换令牌，旧脚本 URL 会自动读取新令牌。'),
-        codeBlock(linux, 'Linux 接入脚本命令'),
+        hint('命令中的控制台地址来自「设置 → 服务器 → external_url」，由服务端动态下发；未配置时才使用当前访问地址，不在页面/脚本中硬编码。'),
+        codeBlock(linuxCurl, 'Linux 接入命令 · curl'),
+        codeBlock(linuxWget, 'Linux 接入命令 · wget'),
+        codeBlock(linuxAuto, 'Linux 接入命令 · 自动（curl → wget）'),
         hint('Windows 安装器下载地址（在目标机以管理员 PowerShell/CMD 运行）：'),
         codeBlock(d.windows_url || '', 'Windows 安装器地址'),
-        codeBlock(win, 'Windows 安装命令'),
+        codeBlock(winPs, 'Windows 一键安装 · PowerShell（含下载）'),
+        codeBlock(winCmd, 'Windows 一键安装 · CMD（含下载）'),
+        codeBlock(winLocal, 'Windows 安装命令（已下载安装器）'),
+        h('h4', { style: 'margin-top:18px' }, ['仅接入 Agent（不安装监控客户端）']),
+        hint('同一安装脚本/安装器，动作改为 agent：仅安装或更新 Agent，不安装/更新 Node Exporter 或 Windows Exporter，也不清理旧监控；原有「Agent + 监控客户端」接入命令保持不变。'),
+        codeBlock(linuxAgentCurl, 'Linux 仅 Agent · curl'),
+        codeBlock(linuxAgentWget, 'Linux 仅 Agent · wget'),
+        codeBlock(linuxAgentAuto, 'Linux 仅 Agent · 自动（curl → wget）'),
+        codeBlock(winAgentPs, 'Windows 仅 Agent · PowerShell（含下载）'),
+        codeBlock(winAgentCmd, 'Windows 仅 Agent · CMD（含下载）'),
+        codeBlock(winAgentLocal, 'Windows 仅 Agent 命令（已下载安装器）'),
         hint('⚠️ 安装脚本与令牌接口无鉴权，仅限内网使用；请在防火墙限制访问来源。')
       ]));
     }
@@ -8176,7 +8277,7 @@
     '清除筛选': 'Clear filters', '导出 CSV': 'Export CSV', '详情日志': 'Details',
     '启动': 'Start', '暂停': 'Pause', '推进': 'Promote', '重试': 'Retry',
     '升级 Agent': 'Upgrade Agent', '测试连接': 'Test connection',
-    '升级状态': 'Upgrade status', '升级成功': 'Upgrade succeeded',
+    '升级状态': 'Upgrade status', '升级成功': 'Upgrade succeeded', '构建版本': 'Build version',
     '升级失败': 'Upgrade failed', '未升级': 'Not upgraded',
     '自升级：未升级': 'Self-upgrade: not upgraded',
     '保存设置': 'Save settings', '保存策略': 'Save policy', '添加所选成员': 'Add selected',
@@ -8314,7 +8415,7 @@
     }
     function selectAllByFilter() {
       var qs = as.filterQS();
-      // 勾选「强制删除在线主机」时，按筛选全选也要包含在线/维护中的主机。
+      // 勾选强制删除时，按筛选全选也要包含在线/维护中/有未完成任务的主机。
       if (state[opts.stateKey + 'Force']) qs.push('force=1');
       api(as.idsURL + (qs.length ? '?' + qs.join('&') : ''))
         .then(function (d) {
@@ -8331,7 +8432,7 @@
       if (!ids.length || busy) return;
       var scopeText = allSel ? '当前筛选结果中的 ' : '选中的 ';
       var forceTip = (opts.allowForce && force)
-        ? '\n\n⚠️ 已勾选强制删除：在线/维护中的主机也会被删除。' : '';
+        ? '\n\n⚠️ 已勾选强制删除：在线/维护中/有未完成任务或指令的主机也会被删除。' : '';
       if (!confirm('确定删除' + scopeText + ids.length + ' ' + opts.unit + opts.noun + '吗？\n' + opts.confirmText + forceTip)) return;
       if (as) {
         // 服务端后台按批删除：刷新页面/切换页签不会中断，回到本页继续显示进度。
@@ -8441,7 +8542,7 @@
               render();
             }
           }, []),
-          ' 强制删除在线主机'
+          ' 强制删除（含在线/有任务主机）'
         ]) : null,
         as ? h('button', {
           class: 'btn ghost small', type: 'button', onclick: selectAllByFilter,
@@ -8528,6 +8629,7 @@
     addAll('os_family', f.os_family);
     addAll('account', f.account);
     addAll('agent_status', f.agent_status);
+    addAll('agent_build_version', f.agent_build_version);
     addAll('upgrade_status', f.upgrade_status);
     return qs;
   }
