@@ -38,6 +38,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
+          # GitHub Actions 缓存服务偶发不可用会导致构建步骤失败；Android 构建可接受无缓存。
+          cache-disabled: true
 
       - name: 安装 gomobile
         run: |
