@@ -20,6 +20,17 @@ android {
         }
     }
 
+    // 按 ABI 拆分 APK：armeabi-v7a / arm64-v8a / x86 / x86_64，
+    // 另保留 universal APK 作为通用包（CI 会重命名为 iflygo-android-*.apk）。
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
+            universalApk true
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

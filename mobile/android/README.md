@@ -20,16 +20,31 @@ go install golang.org/x/mobile/cmd/gomobile@latest
 export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
 gomobile init
 mkdir -p mobile/android/app/libs
-gomobile bind -target=android -androidapi 24 -javapkg=com.iflyelf.iflygo.core -o mobile/android/app/libs/iflygo.aar ./mobile
+# 显式包含全部 Android ABI；Gradle 会按 ABI 拆包并生成 universal APK
+gomobile bind -target=android/arm,android/arm64,android/amd64,android/386 \
+  -androidapi 24 -javapkg=com.iflyelf.iflygo.core \
+  -o mobile/android/app/libs/iflygo.aar ./mobile
 gradle -p mobile/android assembleDebug
 ```
 
-APK 输出：`mobile/android/app/build/outputs/apk/debug/app-debug.apk`
+APK 输出目录：`mobile/android/app/build/outputs/apk/debug/`
 
-发布资产：`iflygo-android.apk`（由 CI 重命名并附加 `.sha256`），可从 latest Release 下载：
+- `app-armeabi-v7a-debug.apk` → 发布名 `iflygo-android-armv7.apk`
+- `app-arm64-v8a-debug.apk` → 发布名 `iflygo-android-arm64.apk`
+- `app-x86-debug.apk` → 发布名 `iflygo-android-x86.apk`
+- `app-x86_64-debug.apk` → 发布名 `iflygo-android-x86_64.apk`
+- `app-universal-debug.apk` → 发布名 `iflygo-android-universal.apk`
+
+发布资产还保留 `iflygo-android.apk` 作为 universal 的兼容旧名，校验和见
+`iflygo-android-sha256.txt`。可从 latest Release 下载：
 ```bash
-wget -O iflygo-android.apk \
-  https://github.com/iflyelf/iflygo/releases/latest/download/iflygo-android.apk
+# 按设备 ABI 选择；不确定时用 universal
+wget -O iflygo-android-armv7.apk \
+  https://github.com/iflyelf/iflygo/releases/latest/download/iflygo-android-armv7.apk
+wget -O iflygo-android-arm64.apk \
+  https://github.com/iflyelf/iflygo/releases/latest/download/iflygo-android-arm64.apk
+wget -O iflygo-android-universal.apk \
+  https://github.com/iflyelf/iflygo/releases/latest/download/iflygo-android-universal.apk
 ```
 当前为 debug 签名（可直接安装）；正式分发建议使用自有 release keystore 重新签名。
 

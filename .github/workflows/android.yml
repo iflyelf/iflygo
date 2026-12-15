@@ -49,7 +49,9 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
           gomobile init
           mkdir -p mobile/android/app/libs
-          gomobile bind -target=android -androidapi 24 -javapkg=com.iflyelf.iflygo.core \
+          # 显式包含 Android 全部 ABI，Gradle 再按 ABI 拆成独立 APK。
+          gomobile bind -target=android/arm,android/arm64,android/amd64,android/386 \
+            -androidapi 24 -javapkg=com.iflyelf.iflygo.core \
             -o mobile/android/app/libs/iflygo.aar ./mobile
 
       - name: 构建 APK
@@ -57,15 +59,28 @@ jobs:
 
       - name: 生成发布用 APK
         run: |
-          cp mobile/android/app/build/outputs/apk/debug/app-debug.apk iflygo-android.apk
-          sha256sum iflygo-android.apk > iflygo-android.apk.sha256
+          OUT=mobile/android/app/build/outputs/apk/debug
+          cp "$OUT/app-armeabi-v7a-debug.apk"  iflygo-android-armv7.apk
+          cp "$OUT/app-arm64-v8a-debug.apk"    iflygo-android-arm64.apk
+          cp "$OUT/app-x86-debug.apk"          iflygo-android-x86.apk
+          cp "$OUT/app-x86_64-debug.apk"       iflygo-android-x86_64.apk
+          cp "$OUT/app-universal-debug.apk"    iflygo-android-universal.apk
+          # 兼容旧下载名：默认指向 universal APK。
+          cp iflygo-android-universal.apk      iflygo-android.apk
+          sha256sum iflygo-android-*.apk > iflygo-android-sha256.txt
+          ls -lh iflygo-android*.apk iflygo-android-sha256.txt
 
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: iflygo-android-apk
           path: |
+            iflygo-android-armv7.apk
+            iflygo-android-arm64.apk
+            iflygo-android-x86.apk
+            iflygo-android-x86_64.apk
+            iflygo-android-universal.apk
             iflygo-android.apk
-            iflygo-android.apk.sha256
+            iflygo-android-sha256.txt
 
       - name: 附加到 Release
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
@@ -74,5 +89,10 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           files: |
+            iflygo-android-armv7.apk
+            iflygo-android-arm64.apk
+            iflygo-android-x86.apk
+            iflygo-android-x86_64.apk
+            iflygo-android-universal.apk
             iflygo-android.apk
-            iflygo-android.apk.sha256
+            iflygo-android-sha256.txt

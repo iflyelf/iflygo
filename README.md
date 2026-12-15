@@ -23,7 +23,7 @@ iFlyGo 是面向云与边缘的**能力整合者（Capability Integrator）**：
 - ✅ **Web 管理**：Token 接入、IPAM、证书签发、配置下发、自定义域名/二级前缀
 - ✅ **跨平台**：`CGO_ENABLED=0` 交叉编译，Linux / Windows / macOS / 树莓派 / NAS
 - ✅ **多种部署**：二进制/systemd（含多副本 HA）、Windows 服务（SCM）、Docker Compose、Nginx 反向代理示例
-- ✅ **移动客户端**：Android APK（完整 VpnService 隧道，兼容 HarmonyOS 4/4.2 及以下）
+- ✅ **移动客户端**：Android APK（armv7 / arm64 / x86 / x86_64 / universal，完整 VpnService 隧道，兼容 HarmonyOS 4/4.2 及以下）
 - ✅ **远程桌面（CrossDesk）**：独立 CrossDesk Server + Coturn + Web 客户端集成，支持跨平台远控、桌面墙、文件传输、CLI/MCP、可信设备与自托管；原生信令可选 Redis 多副本
 
 ### 升级控制平台（完整复刻 upgrade_mgr）
@@ -299,8 +299,14 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/iflygo-client ./cmd/cli
 | `iflygo-client-<os>-<arch>` / `.exe` | 自动升级使用的原始二进制 |
 | `iflygo-client-manifest.json` | 客户端升级清单（版本、SHA256、下载 URL） |
 | `install-windows-monitor.exe` | 可选：主机监控一体化安装器 |
-| `iflygo-android.apk` | Android 隧道客户端 |
-| `checksums.txt` | 全部制品的 SHA256 |
+| `iflygo-android-armv7.apk` | Android 隧道客户端：armeabi-v7a（32 位 ARM） |
+| `iflygo-android-arm64.apk` | Android 隧道客户端：arm64-v8a（64 位 ARM） |
+| `iflygo-android-x86.apk` | Android 隧道客户端：x86（32 位模拟器） |
+| `iflygo-android-x86_64.apk` | Android 隧道客户端：x86_64（64 位模拟器） |
+| `iflygo-android-universal.apk` | Android 隧道客户端：全架构通用包 |
+| `iflygo-android.apk` | 兼容旧下载名（等同 universal） |
+| `iflygo-android-sha256.txt` | Android APK 校验和 |
+| `checksums.txt` | 二进制/客户端制品的 SHA256（Android 见上一行） |
 
 ```bash
 PROXY="https://proxy.xiaonuo.live/?url="
@@ -1469,15 +1475,28 @@ docker compose up -d
 - **兼容性**：APK 可安装在 **HarmonyOS 4 / 4.2 及以下**（Android 兼容）；
   HarmonyOS NEXT（5.x）不兼容 Android APK，需要原生 ArkTS HAP（**当前未构建**）
 - **构建**：`.github/workflows/android.yml` 自动执行
-  `gomobile bind` + `gradle assembleDebug`；构建产物为 `app-debug.apk`，
-  发布资产命名为 `iflygo-android.apk`（附 `.sha256`），手动触发/tag 时附加到 Release
-- **下载**：
+  `gomobile bind -target=android/arm,android/arm64,android/amd64,android/386`
+  + `gradle assembleDebug`，Gradle 按 ABI 拆包并保留 universal APK
+- **发布资产**：
+  - `iflygo-android-armv7.apk`（armeabi-v7a，32 位 ARM）
+  - `iflygo-android-arm64.apk`（arm64-v8a，64 位 ARM）
+  - `iflygo-android-x86.apk` / `iflygo-android-x86_64.apk`（模拟器）
+  - `iflygo-android-universal.apk`（全架构通用）
+  - `iflygo-android.apk`（兼容旧名，等同 universal）
+  - `iflygo-android-sha256.txt`（全部 APK 校验和）
+- **下载**（按设备 ABI 选择，旧设备/不确定时用 universal）：
   ```bash
   PROXY="https://proxy.xiaonuo.live/?url="
   BASE="https://github.com/iflyelf/iflygo/releases/latest/download"
   # 国内默认走代理；海外可改为 DOWNLOAD="$BASE"
   DOWNLOAD="${PROXY}${BASE}"
-  wget -q -c -O iflygo-android.apk "${DOWNLOAD}/iflygo-android.apk"
+
+  # 32 位 ARM（armeabi-v7a）
+  wget -q -c -O iflygo-android-armv7.apk "${DOWNLOAD}/iflygo-android-armv7.apk"
+  # 64 位 ARM
+  wget -q -c -O iflygo-android-arm64.apk "${DOWNLOAD}/iflygo-android-arm64.apk"
+  # 不确定 ABI / 兼容旧下载名
+  wget -q -c -O iflygo-android-universal.apk "${DOWNLOAD}/iflygo-android-universal.apk"
   ```
   当前为 debug 签名（可直接安装）；正式分发建议配置自有 release keystore 后重新签名。
 - **本地构建**：见 `mobile/android/README.md`（需要 JDK 17、Android SDK 34、
@@ -1746,7 +1765,7 @@ iflygo-client run --tcp-relay off   # 等价 --data-plane udp
 
 - 推 tag `v*` 触发：Docker 多架构发布（Docker Hub + 华为云 SWR）+ 全平台二进制 Release
 - Windows 发布包（zip）内置 `wintun.dll`，解压即用
-- Android APK（`iflygo-android.apk`）由 `android.yml` 构建；手动触发/tag 时附加到 Release
+- Android APK（armv7 / arm64 / x86 / x86_64 / universal）由 `android.yml` 构建；手动触发/tag 时附加到 Release
 - `workflow_dispatch` 手动触发构建
 - `update-version.yml` 每天检测 Nebula / upgrade_mgr / grdp / CrossDesk Web Client 上游并自动开 PR
 
