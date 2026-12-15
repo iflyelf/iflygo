@@ -1,8 +1,15 @@
 # iFlyGo 🚀
 
-高可用 P2P 隧道 + 升级控制平台 + 远程访问/管理的一体化平台。目标：用**两个自包含的 Go 静态二进制**（`iflygo-server` / `iflygo-client`）构建一个可水平扩展、数据面去中心化的安全隧道服务，并完整复刻 `upgrade_mgr` 的主机/组件/制品/任务/RBAC/审计/AI 管理能力，附远程访问（DDNSTO）与远程管理套件（Liaison）。
+iFlyGo 是面向云与边缘的**能力整合者（Capability Integrator）**：用**两个自包含的 Go 静态二进制**（`iflygo-server` / `iflygo-client`）把安全组网、主机运维、远程访问、远程桌面与智能调用统一到一个控制面。它不重复实现每个垂直能力，而是通过适配层、策略层和统一 API/MCP/CLI，安全地编排 Nebula、upgrade_mgr、grdp、CrossDesk、Coturn、Pion 等上游能力，并保留清晰的许可证与升级边界。
 
 ## ✨ 特性
+
+### 能力整合
+- ✅ **统一能力模型**：网络、主机、制品、任务、远程桌面、远程管理、远程访问统一为资源/策略/API
+- ✅ **多入口一致**：Web、REST API、MCP、CLI 调用同一套能力，不要求用户理解底层引擎
+- ✅ **智能路由与降级**：数据面 auto/tcp/udp、网关/副本健康切换、CrossDesk 原生信令/外部 Server 二选一
+- ✅ **策略先行**：租户、RBAC、AI Token、审计、会话/任务状态覆盖所有能力调用
+- ✅ **上游自动同步**：Nebula、upgrade_mgr、grdp、CrossDesk Web Client 由 CI 检测并开 PR
 
 ### 隧道（数据面去中心化）
 - ✅ **P2P 优先**：UDP 打洞成功走直连，性能不受服务端带宽限制
@@ -54,6 +61,82 @@
 | | `edge` | 443 入口、Host/SNI 路由、ACME |
 | | `gateway` | 不安全路由网关（转发/NAT/子网探测） |
 | `iflygo-client` | — | Token 注册、overlay、L7 隧道、服务守护、自升级 |
+
+## 🧠 能力整合者（Capability Integrator）
+
+iFlyGo 的定位不是再造一个“大而全”的垂直系统，而是做**能力的编排层**：
+
+- 每个上游只负责自己最擅长的引擎能力（组网、控制面、RDP、远控、TURN、媒体）；
+- iFlyGo 负责统一身份、权限、租户、策略、网络、审计、生命周期和调用入口；
+- 用户通过 Web / API / MCP / CLI 表达“要做什么”，由能力路由选择合适引擎；
+- 上游可替换、可降级、可独立升级，避免单点锁定。
+
+> 这里的“子模块”是广义能力引擎：既包括 `third_party/` 下的 Git 子模块，
+> 也包括以 Docker 镜像、Go module 或官方 Release 接入的 CrossDesk Server、
+> Coturn、Pion 等。
+
+### 整合原则
+
+- **统一能力模型**：把网络、主机、组件/制品、任务、远程桌面、远程管理、远程访问
+  映射为统一的资源、动作、策略和审计事件。
+- **统一入口**：同一能力在 Web、REST、MCP、CLI 中保持一致语义；底层是
+  Nebula、CrossDesk、grdp 还是内置 Go 实现，对调用方透明。
+- **策略先行**：租户边界、RBAC、AI Token、设备授权、审计在能力执行前生效；
+  模型/自动化不能绕过权限直接调用底层。
+- **适配器隔离**：上游以子模块、Go module、Docker 镜像或官方 Release 接入，
+  许可证与升级边界清晰；iFlyGo 不修改上游协议。
+- **智能选路与降级**：依据网络条件选择 UDP/TCP/relay/edge，依据健康状态切换
+  gateway/副本，CrossDesk 信令可在原生 Go 与外部 Server 之间选择。
+- **可观测**：每次能力调用产生审计、指标、会话/任务状态，能回答“谁在什么
+  策略下调用了哪个引擎、结果如何”。
+
+### 能力矩阵
+
+| 能力域 | 能力引擎 | iFlyGo 的统一封装 | 智能调用方式 |
+|---|---|---|---|
+| 安全组网 | Nebula | 网络/IPAM/PKI/节点/路由/网关 | `auto` 数据面、健康检查、ECMP/故障切换 |
+| 主机运维 | upgrade_mgr | 主机/组件/制品/升级任务/灰度/RBAC/审计 | 在线筛选、批次/重试/回滚、Agent 自升级 |
+| Web 远控 | CrossDesk Web Client + 原生 Agent | `/crossdesk/web`、设备/会话/票据 | 原生信令/外部 Server 二选一、Redis 多副本 |
+| RDP | grdp | Liaison Web RDP | 按目标主机与策略打开单会话 |
+| SSH/VNC/DB/LLM | Liaison | 远程管理套件 | Casbin 策略 + WebSocket 单会话 |
+| 远程访问 | edge + DDNSTO | 子域名/隧道/自定义域名 | 自动分配、Host/SNI 路由、边缘转发 |
+| 实时媒体 | Pion | Agent 视频/音频/DataChannel | 编码/码率/帧率协商、PCM/ADPCM/VP8/H.264 |
+| 智能调用 | MCP + AI Token + 工具注册 | 能力工具/技能/自然语言入口 | 模型选择工具 → 策略校验 → 执行 → 审计 |
+
+### 目标调用链路
+
+```text
+Web / REST / CLI / MCP / AI
+        ↓
+统一能力清单 + 参数校验
+        ↓
+租户 / RBAC / AI Token / 设备授权 / 审批
+        ↓
+能力路由器（组网 / 运维 / 远控 / 媒体 / 访问）
+        ↓
+Nebula | upgrade_mgr | grdp | CrossDesk | Coturn | Pion
+        ↓
+审计 / 指标 / 会话与任务状态 / 失败回退
+```
+
+典型编排（目标交互）：
+
+| 用户意图 | iFlyGo 编排的能力 |
+|---|---|
+| “把这批在线主机升级到 1.2.0” | `upgrade_mgr` 任务/批次/重试 + 在线主机筛选 + Agent 自升级 + 审计 |
+| “打开设备 123 的桌面” | CrossDesk 设备授权/票据 + 原生信令或外部 Server + WebRTC/TURN 兜底 |
+| “登录内网主机排查” | Nebula overlay + Liaison Web SSH/RDP + Casbin 策略 + 会话审计 |
+| “给客户开一个临时访问入口” | DDNSTO 子域名 + edge Host/SNI 路由 + 证书 + 到期回收 |
+
+> “智能”不等于绕过策略：模型或自动化只能调用已注册、已授权的能力；
+> 高风险操作仍受 RBAC、租户边界、审计和人工确认约束。
+
+### 当前基础与演进
+
+- **已落地**：统一 Web/API/MCP/CLI、自动数据面、网关/副本故障切换、
+  CrossDesk 原生信令与 Redis 多副本、上游子模块自动同步。
+- **演进方向**：能力注册表/依赖图、跨模块工作流编排（如“发现主机 → 升级 →
+  验证 → 回滚”）、基于时延/成本/合规策略的自动选路。
 
 ## 📦 当前状态
 
